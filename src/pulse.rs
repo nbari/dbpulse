@@ -77,21 +77,12 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
-#[derive(Debug, Clone, Copy)]
+// Library entry points retain per-check size sampling. The CLI selects its own cadence.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct MonitorOptions {
     pub detailed: bool,
     pub jitter: u16,
     pub size_interval: u32,
-}
-
-impl Default for MonitorOptions {
-    fn default() -> Self {
-        Self {
-            detailed: false,
-            jitter: 0,
-            size_interval: 300,
-        }
-    }
 }
 
 /// Start the monitoring service
@@ -646,7 +637,7 @@ async fn run_loop(
         ..Default::default()
     };
     if options.jitter > 0 {
-        let delay = rand::random_range(0..=u64::from(options.jitter) * 1000);
+        let delay = rand::random_range(0..=u64::from(options.jitter.min(every)) * 1000);
         time::sleep(time::Duration::from_millis(delay)).await;
     }
 

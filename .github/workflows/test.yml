@@ -58,7 +58,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macOS-latest
+          - macos-26-intel
         rust:
           - stable
     runs-on: ${{ matrix.os }}
@@ -243,6 +243,9 @@ jobs:
         env:
           RUN_FAILOVER_TRANSITION_TESTS: '1'
           RUST_BACKTRACE: 1
+
+      - name: Check read-only transitions and restricted metadata
+        run: bash scripts/test-server-modes.sh docker
 
       - name: Show database logs on failure
         if: failure()

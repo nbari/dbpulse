@@ -192,6 +192,7 @@ test-failover:
   RUN_FAILOVER_TRANSITION_TESTS=1 cargo test --locked --test postgres_test test_postgres_pulse_transition_stop_start -- --ignored --nocapture --test-threads=1
   RUN_FAILOVER_TRANSITION_TESTS=1 cargo test --locked --test mariadb_test test_mariadb_pulse_transition_stop_start -- --ignored --nocapture --test-threads=1
 
+  bash scripts/test-server-modes.sh podman
   podman rm -f dbpulse-postgres dbpulse-mariadb > /dev/null 2>&1
   echo "✅ Failover transition tests complete!"
 

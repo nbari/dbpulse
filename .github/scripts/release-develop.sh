@@ -75,7 +75,7 @@ else
             sed -n "s/.*<!-- Release run \([0-9][0-9]*\) at $sha -->.*/\1/p" | tail -n 1)" || publisher=
     fi
     failed="$(jq -r --arg tag "$tag" --arg publisher "$publisher" '
-        [.[] | select(.status == "completed" and .conclusion == "failure")
+        [.[] | select(.status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled"))
              | select($tag == "" or (.id | tostring) == $publisher)] |
         min_by(.id) | select(. != null) | "\(.id) \(.run_attempt)"
     ' <<<"$listed")"

@@ -66,8 +66,10 @@ seconds and `--interval`. The session requests a five-second statement timeout
 and a two-second lock timeout. Each check uses the remaining interval for
 sleep. An overrun gets a one-second pause before the next attempt.
 
-Table and database sizes refresh every five minutes by default, and after
-recovery or a backend change. Row estimates refresh on writable checks.
+The CLI samples table and database sizes every five minutes by default and
+after recovery or a backend change. Failed size queries retire the affected
+series until the next sample. The library keeps sampling on every writable
+check. Row estimates refresh on writable checks.
 PostgreSQL creates the cleanup index only when it is missing. See
 [table cleanup](#table-cleanup) for the hourly DDL check.
 
@@ -124,7 +126,9 @@ a read-only check might produce these lines.
 With `--detailed`, the record includes an `operations` array. Each entry looks
 like `{"operation":"connect","status":"success","duration_ms":5.42}`.
 Retries produce separate entries. The transaction test includes begin and
-rollback, so adding the durations can exceed the overall runtime.
+rollback, so adding the durations can exceed the overall runtime. A timeout
+during rollback can count against both operations. Use
+`dbpulse_iterations_total` to count whole checks.
 
 ## Usage
 
@@ -147,7 +151,7 @@ dbpulse [OPTIONS] --dsn <DSN>
 | `-l, --listen <IP>` | `DBPULSE_LISTEN` | `[::]` | IP address to bind to (supports IPv4 and IPv6) |
 | `-r, --range <RANGE>` | `DBPULSE_RANGE` | `100` | Upper limit for random ID generation, minimum `1` |
 | `--detailed` | `DBPULSE_DETAILED` | `false` | Include per-operation outcomes and elapsed milliseconds in JSON |
-| `--jitter <SECONDS>` | `DBPULSE_JITTER` | `0` | Random delay up to this limit before the first check |
+| `--jitter <SECONDS>` | `DBPULSE_JITTER` | `0` | Random delay before the first check, capped at one interval |
 | `--size-interval <SECONDS>` | `DBPULSE_SIZE_INTERVAL` | `300` | Minimum time between table and database size queries, `0` for every check |
 | N/A | `DBPULSE_TLS_CERT_CACHE_TTL` | `3600` | TLS certificate cache TTL in seconds (0 to disable caching) |
 

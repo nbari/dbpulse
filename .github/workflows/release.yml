@@ -65,6 +65,7 @@ jobs:
             echo "::error::Develop must contain main before releasing."
             exit 1
           fi
+          bash .github/scripts/changelog.sh notes "$INFO_VERSION" > /dev/null
           bash .github/scripts/check-release-version.sh "$INFO_VERSION"
           bash .github/scripts/ci-ok-status.sh "$GITHUB_REPOSITORY" "$GITHUB_SHA"
           {
@@ -107,10 +108,10 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
           - build: macos
-            os: macos-latest
+            os: macos-26-intel
             target: x86_64-apple-darwin
           - build: macos
-            os: macos-latest
+            os: macos-26-intel
             target: aarch64-apple-darwin
     steps:
       - name: Checkout
@@ -286,6 +287,11 @@ jobs:
             echo "Built from \`${GITHUB_SHA}\` with Rust ${RUST}."
           } > "${RUNNER_TEMP}/notes.md"
           cat "${RUNNER_TEMP}/notes.md"
+
+      # Verify the publisher configuration before creating an immutable tag.
+      # The action revokes this token on job exit. Publish obtains its own.
+      - name: Check crates.io Trusted Publishing before tagging
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
 
       - name: Publish and verify the GitHub release
         id: publish

@@ -18,6 +18,8 @@
 * Serve Prometheus text with the correct content type for Prometheus 3.
 * Skip redundant PostgreSQL index creation. Report index lock timeouts and
   cleanup failures without hiding successful read/write results.
+* Handle numeric and text read-only modes on MySQL and MariaDB. Keep optional
+  server metadata separate so restricted permissions do not fail a healthy check.
 * Retire stale database observations after failure and stale write-side gauges
   on read-only servers. Classify common database errors by driver codes.
 
@@ -29,7 +31,7 @@
 * Measure connection hold time after connect, add finer latency buckets and
   use a monotonic clock for elapsed time and scheduling.
 * Combine server metadata queries and refresh database and table sizes every
-  300 seconds by default. Set `--size-interval 0` for the old cadence.
+  300 seconds by default in the CLI. Set `--size-interval 0` for the old cadence.
 * Prepare signed release candidates on `sandbox` and publish the tested `develop`
   commit with `just release`. Release downloads and the GHCR image carry
   provenance attestations.

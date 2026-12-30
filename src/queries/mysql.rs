@@ -130,12 +130,14 @@ const MYSQL_ERR_NO_SUCH_TABLE: u16 = 1146;
 
 /// Did this fail only because the monitoring table was not there?
 fn is_missing_table_error(error: &anyhow::Error) -> bool {
-    mysql_error_number(error) == Some(MYSQL_ERR_NO_SUCH_TABLE)
+    error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(mysql_error_number)
+        == Some(MYSQL_ERR_NO_SUCH_TABLE)
 }
 
-fn mysql_error_number(error: &anyhow::Error) -> Option<u16> {
+fn mysql_error_number(error: &sqlx::Error) -> Option<u16> {
     error
-        .downcast_ref::<sqlx::Error>()?
         .as_database_error()?
         .try_downcast_ref::<MySqlDatabaseError>()
         .map(MySqlDatabaseError::number)
@@ -231,7 +233,12 @@ fn mysql_connect_options(dsn: &DSN, tls: &TlsConfig) -> MySqlConnectOptions {
 
 async fn connect_mysql(options: &MySqlConnectOptions, dsn: &DSN) -> Result<MySqlConnection> {
     match measure("mysql", "connect", options.connect()).await {
-        Err(error) if mysql_error_number(&error) == Some(1049) => {
+        Err(error)
+            if error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(mysql_error_number)
+                == Some(1049) =>
+        {
             measure(
                 "mysql",
                 "create_database",
@@ -278,13 +285,20 @@ async fn set_mysql_session_timeouts(conn: &mut MySqlConnection) -> Result<()> {
 }
 
 async fn fetch_mysql_health_info(conn: &mut MySqlConnection) -> Result<MySqlHealthInfo> {
-    let row = sqlx::query("SELECT VERSION(), @@hostname, CAST(@@read_only AS SIGNED)")
+    // MariaDB 12 returns an enum (OFF, ON, NO_LOCK, ...), while MySQL
+    // returns 0 or 1. A numeric cast maps MariaDB's ON to zero.
+    let row = sqlx::query("SELECT VERSION(), CAST(@@read_only AS CHAR)")
         .fetch_one(&mut *conn)
         .await
         .context("Failed to fetch MySQL server information")?;
     let version = row.try_get(0)?;
-    let db_host = row.try_get(1)?;
-    let read_only = row.try_get::<i64, _>(2)? != 0;
+    let mode: String = row.try_get(1)?;
+    let read_only = mode != "0" && !mode.eq_ignore_ascii_case("OFF");
+    let db_host = sqlx::query_scalar("SELECT @@hostname")
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten();
     let uptime_seconds = sqlx::query("SHOW GLOBAL STATUS LIKE 'Uptime'")
         .fetch_optional(&mut *conn)
         .await
@@ -315,32 +329,27 @@ const REPLICA_LAG_COLUMNS: [&str; 2] = ["Seconds_Behind_Source", "Seconds_Behind
 /// `SHOW SLAVE STATUS` in 8.0.22. Neither name covers every supported server,
 /// so try the modern spelling first and fall back on the older one when the
 /// server rejects it outright.
-const REPLICA_STATUS_STATEMENTS: [&str; 2] = ["SHOW REPLICA STATUS", "SHOW SLAVE STATUS"];
-
 async fn maybe_record_mysql_replication_lag(conn: &mut MySqlConnection) {
-    let mut lag = None;
-
-    for statement in REPLICA_STATUS_STATEMENTS {
-        match measure(
-            "mysql",
-            "replication",
-            sqlx::query(statement).fetch_optional(&mut *conn),
-        )
-        .await
+    // Both spellings serve one probe. Count its final outcome only.
+    let status = measure("mysql", "replication", async {
+        match sqlx::query("SHOW REPLICA STATUS")
+            .fetch_optional(&mut *conn)
+            .await
         {
-            // Understood, and this server is a replica.
-            Ok(Some(row)) => {
-                lag = REPLICA_LAG_COLUMNS
-                    .iter()
-                    .find_map(|column| row.try_get::<Option<i64>, _>(*column).ok().flatten());
-                break;
+            Err(error) if mysql_error_number(&error) == Some(1064) => {
+                sqlx::query("SHOW SLAVE STATUS")
+                    .fetch_optional(&mut *conn)
+                    .await
             }
-            // Statement unknown on this server version; try the other spelling.
-            Err(error) if mysql_error_number(&error) == Some(1064) => {}
-            // A different spelling cannot repair a timeout or missing grant.
-            Ok(None) | Err(_) => break,
+            result => result,
         }
-    }
+    })
+    .await;
+    let lag = status.ok().flatten().and_then(|row| {
+        REPLICA_LAG_COLUMNS
+            .iter()
+            .find_map(|column| row.try_get::<Option<i64>, _>(*column).ok().flatten())
+    });
 
     // A NULL or absent value means replication is not running. Report nothing
     // rather than leaving the previous sample frozen in place, which would

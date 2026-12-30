@@ -107,13 +107,9 @@ pub async fn test_rw_with_table(
         let id = postgres_read_write_cycle_resilient(&mut conn, now, range, table_name).await?;
         if !health_info.index_exists {
             let sql = format!("CREATE INDEX IF NOT EXISTS idx_{table_name}_t2 ON {table_name}(t2)");
-            if measure(
-                "postgres",
-                "create_index",
-                sqlx::query(AssertSqlSafe(sql)).execute(&mut conn),
-            )
-            .await
-            .is_err()
+            if execute_postgres_create(&mut conn, "create_index", sql)
+                .await
+                .is_err()
             {
                 TABLE_MAINTENANCE_ERRORS
                     .with_label_values(&["postgres", "create_index"])
@@ -292,22 +288,38 @@ async fn fetch_postgres_health_info(
     conn: &mut sqlx::PgConnection,
     table_name: &str,
 ) -> Result<PostgresHealthInfo> {
+    // Keep optional catalog reads separate from the required server mode.
+    // A monitoring role can write its own table without permission to read
+    // the postmaster start time or backend address.
     let row = sqlx::query(
-        "SELECT current_setting('server_version'), COALESCE(inet_server_addr()::text, 'local'),
-                EXTRACT(EPOCH FROM NOW() - pg_postmaster_start_time())::bigint,
-                current_setting('transaction_read_only') = 'on',
-                to_regclass($1) IS NOT NULL",
+        "SELECT current_setting('server_version'),
+                current_setting('transaction_read_only') = 'on'",
     )
-    .bind(format!("idx_{table_name}_t2"))
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await
     .context("Failed to fetch PostgreSQL server information")?;
+    let db_host = sqlx::query_scalar("SELECT COALESCE(inet_server_addr()::text, 'local')")
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten();
+    let uptime_seconds =
+        sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM NOW() - pg_postmaster_start_time())::bigint")
+            .fetch_optional(&mut *conn)
+            .await
+            .ok()
+            .flatten();
+    let index_exists = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("idx_{table_name}_t2"))
+        .fetch_one(conn)
+        .await
+        .unwrap_or(false);
     Ok(PostgresHealthInfo {
         version: row.try_get(0)?,
-        db_host: row.try_get(1)?,
-        uptime_seconds: row.try_get(2)?,
-        read_only: row.try_get(3)?,
-        index_exists: row.try_get(4)?,
+        read_only: row.try_get(1)?,
+        db_host,
+        uptime_seconds,
+        index_exists,
     })
 }
 
@@ -423,7 +435,7 @@ async fn monitor_postgres_blocked_sessions(conn: &mut sqlx::PgConnection) {
 }
 
 /// Tolerate only the concurrent-creation race: two instances running
-/// `CREATE TABLE IF NOT EXISTS` at once lose the race in the system catalog,
+/// `CREATE TABLE` or `CREATE INDEX` at once lose the race in the system catalog,
 /// not in the statement. Match the SQLSTATE (`42P07` `duplicate_table`,
 /// `23505` from the `pg_class` unique index) and keep the message check as a
 /// fallback for PostgreSQL-compatible servers that phrase the race
@@ -454,17 +466,21 @@ async fn ensure_postgres_table(conn: &mut sqlx::PgConnection, table_name: &str) 
         )
         "
     );
-    measure("postgres", "create_table", async {
-        match sqlx::query(AssertSqlSafe(create_table_sql))
-            .execute(conn)
-            .await
-        {
+    execute_postgres_create(conn, "create_table", create_table_sql).await
+}
+
+async fn execute_postgres_create(
+    conn: &mut sqlx::PgConnection,
+    operation: &'static str,
+    sql: String,
+) -> Result<()> {
+    measure("postgres", operation, async {
+        match sqlx::query(AssertSqlSafe(sql)).execute(conn).await {
             Err(error) if is_ignorable_postgres_create_error(&error) => Ok(()),
             result => result.map(|_| ()),
         }
     })
-    .await?;
-    Ok(())
+    .await
 }
 
 async fn postgres_insert_and_verify(
