@@ -1,0 +1,57 @@
+shape: sequence_diagram
+client: dbpulse {
+  style: {
+    fill: "#15365C"
+    stroke: "#15365C"
+    font-color: "#FFFFFF"
+    bold: true
+    font-size: 23
+    border-radius: 12
+  }
+}
+db: Database {
+  style: {
+    fill: "#0B6356"
+    stroke: "#0B6356"
+    font-color: "#FFFFFF"
+    bold: true
+    font-size: 23
+    border-radius: 12
+  }
+}
+
+setup: "1   Each pulse starts a fresh session" {
+  client -> db: "connect   •   open a session, negotiate TLS if enabled, authenticate"
+  client -> db: "ping   •   SELECT 1 on the same session"
+  client -> db: "SET session timeouts   •   5 s statement, 2 s lock"
+  client -> db: "Read version, read-only mode, host, uptime and replication state"
+}
+readonly: "2a   Read-only or in recovery" {
+  db -> client: "Skip writes and maintenance   •   go to step 3 with pulse 0"
+  style.fill: "#FFF0E7"
+}
+write: "2b   Writable" {
+  client -> db: "Count blocked sessions   •   CREATE TABLE IF NOT EXISTS"
+  client -> db: "INSERT INTO dbpulse_rw (id, t1, uuid) …   •   upsert by id"
+  client -> db: "SELECT t1, uuid FROM dbpulse_rw WHERE id = …"
+  db -> client: "Check the timestamp and UUID against the write"
+  client -> db: "BEGIN   →   upsert a test row   →   UPDATE … SET t1 = 0"
+  client -> db: "SELECT t1 …   •   expect 0 inside the transaction"
+  client -> db: "ROLLBACK   →   SELECT t1 … again"
+  db -> client: "Verify the row is absent or the value is no longer 0"
+  style.fill: "#E7F7F2"
+}
+maintenance: "2b   Table maintenance after a verified write and rollback" {
+  client -> db: "PostgreSQL only   •   CREATE INDEX on t2 if missing"
+  client -> db: "DELETE up to 10,000 rows older than one hour"
+  client -> db: "At minute 00 with id < 5   •   SELECT COUNT(*)"
+  client -> db: "If that count is below 100,000   •   DROP TABLE IF EXISTS"
+  client -> db: "If the table remains   •   estimate rows and sample sizes when due"
+  style.fill: "#E7F7F2"
+}
+finish: "3   Finish the check" {
+  client -> db: "If using TLS, read the session details and check the certificate cache"
+  client -> db: "Probe on a cache miss, then close the SQL session"
+  client -> client: "Update metrics, emit JSON and wait for the next interval"
+}
+**.style.italic: false
