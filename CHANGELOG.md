@@ -32,6 +32,8 @@
   use a monotonic clock for elapsed time and scheduling.
 * Combine server metadata queries and refresh database and table sizes every
   300 seconds by default in the CLI. Set `--size-interval 0` for the old cadence.
+* Ship macOS binaries for Apple Silicon only. Intel Mac users can build
+  from source with `cargo install dbpulse --locked`.
 * Prepare signed release candidates on `sandbox` and publish the tested `develop`
   commit with `just release`. Release downloads and the GHCR image carry
   provenance attestations.

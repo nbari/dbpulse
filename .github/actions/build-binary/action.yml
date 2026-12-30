@@ -51,10 +51,8 @@ runs:
         TARGET: ${{ inputs.target }}
       run: cargo build --release --locked --target "${TARGET}"
 
-    # A binary that builds but does not run, or reports another version, fails here. Only
-    # a Linux target runs on the Linux runner; the macOS binary is built for another CPU.
+    # Each target runs on a native runner, including Apple Silicon.
     - name: Smoke test
-      if: contains(inputs.target, 'linux')
       shell: bash
       env:
         TARGET: ${{ inputs.target }}

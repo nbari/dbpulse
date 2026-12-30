@@ -108,10 +108,7 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
           - build: macos
-            os: macos-26-intel
-            target: x86_64-apple-darwin
-          - build: macos
-            os: macos-26-intel
+            os: macos-latest
             target: aarch64-apple-darwin
     steps:
       - name: Checkout
@@ -235,7 +232,7 @@ jobs:
           done
           expected="$(
             {
-              for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-apple-darwin aarch64-apple-darwin; do
+              for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
                 echo "${PACKAGE}-${VERSION}-${target}.tar.gz"
               done
               echo "${PACKAGE}-${VERSION}.crate"
