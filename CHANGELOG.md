@@ -4,6 +4,8 @@
 
 * Monitor Valkey through a single TCP endpoint with a fresh authenticated
   connection, optional TLS, and a short-lived write and read-back probe.
+  Compare connection latency with `PING` in Grafana and inspect `SET`, `GET`,
+  and cleanup timings. Use `just test-valkey` to run the disposable fixtures.
 
 ### Fixed
 

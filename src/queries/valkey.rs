@@ -264,6 +264,105 @@ mod tests {
         core::{IntoContainerPort, WaitFor},
         runners::AsyncRunner,
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Exercise failures that cannot reliably be scheduled between commands on
+    // a real server. This peer still exchanges RESP with the production client.
+    async fn scripted_probe(read_back: Option<bool>) -> Result<()> {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let exchange = async move {
+            #[allow(
+                clippy::default_trait_access,
+                reason = "redis does not re-export the decoder type used by this parser"
+            )]
+            let mut decoder = Default::default();
+            let command = redis::parse_redis_value_async(&mut decoder, &mut server)
+                .await
+                .unwrap();
+            assert_eq!(
+                redis::from_redis_value::<Vec<String>>(command).unwrap(),
+                ["PING"]
+            );
+            server.write_all(b"+PONG\r\n").await.unwrap();
+            let command = redis::parse_redis_value_async(&mut decoder, &mut server)
+                .await
+                .unwrap();
+            let args = redis::from_redis_value::<Vec<String>>(command).unwrap();
+            let args_view = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let ["SET", key, value, "NX", "EX", "60"] = args_view.as_slice() else {
+                panic!("unexpected probe SET: {args:?}");
+            };
+            assert!(key.starts_with("dbpulse:"));
+            server.write_all(b"+OK\r\n").await.unwrap();
+            let command = redis::parse_redis_value_async(&mut decoder, &mut server)
+                .await
+                .unwrap();
+            assert_eq!(
+                redis::from_redis_value::<Vec<String>>(command).unwrap(),
+                ["GET", *key]
+            );
+            match read_back {
+                Some(true) => {
+                    let reply = format!("${}\r\n{value}\r\n", value.len());
+                    server.write_all(reply.as_bytes()).await.unwrap();
+                }
+                Some(false) => server.write_all(b"$5\r\nstale\r\n").await.unwrap(),
+                None => server.write_all(b"$-1\r\n").await.unwrap(),
+            }
+            let command = redis::parse_redis_value_async(&mut decoder, &mut server)
+                .await
+                .unwrap();
+            assert_eq!(
+                redis::from_redis_value::<Vec<String>>(command).unwrap(),
+                ["DEL", *key]
+            );
+            // For a verified read, leave DEL unanswered until its budget
+            // expires. In every case the check owns the socket lifetime.
+            if read_back != Some(true) {
+                server.write_all(b":1\r\n").await.unwrap();
+            }
+            let mut remaining = Vec::new();
+            server.read_to_end(&mut remaining).await.unwrap();
+            assert_eq!(remaining, [] as [u8; 0]);
+        };
+        let check = async move {
+            let settings = RedisConnectionInfo::default()
+                .set_protocol(ProtocolVersion::RESP2)
+                .set_skip_set_lib_name();
+            let (mut connection, driver) = MultiplexedConnection::new(&settings, client).await?;
+            tokio::select! {
+                biased;
+                result = probe(&mut connection) => result,
+                () = driver => Err(anyhow::anyhow!("scripted connection closed")),
+            }
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::join!(check, exchange).0
+        })
+        .await
+        .expect("scripted check finished")
+    }
+
+    #[tokio::test]
+    async fn missing_or_wrong_value_fails_the_probe() {
+        for read_back in [None, Some(false)] {
+            let error = scripted_probe(read_back)
+                .await
+                .expect_err("invalid read-back");
+            assert!(error.to_string().contains("missing or mismatched"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_cleanup_preserves_a_verified_probe() {
+        let attempts =
+            crate::metrics::OPERATION_ATTEMPTS.with_label_values(&[DATABASE, "cleanup", "timeout"]);
+        let before = attempts.get();
+        scripted_probe(Some(true))
+            .await
+            .expect("required operations passed");
+        assert!(attempts.get() > before, "cleanup timeout must be recorded");
+    }
 
     /// Exercise the production driver in a test process that exits normally
     /// so LLVM records coverage. The CLI tests kill their long-running child.
