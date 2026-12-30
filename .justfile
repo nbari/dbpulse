@@ -114,6 +114,7 @@ test-valkey:
   export DBPULSE_TEST_CERTS_DIR="$scratch/certs"
   bash scripts/gen-certs.sh > "$scratch/certs.log" 2>&1 || { cat "$scratch/certs.log" >&2; exit 1; }
   cargo test --locked --test valkey_test -- --ignored
+  cargo test --locked --lib valkey_driver_fixture -- --ignored
 
 # Run integration tests (non-TLS)
 test-integration:

@@ -85,6 +85,7 @@ jobs:
           cargo test --verbose -- --nocapture
           cargo test --test postgres_test -- --ignored --nocapture
           cargo test --test mariadb_test -- --ignored --nocapture
+          cargo test --lib valkey_driver_fixture -- --ignored --nocapture
         env:
           RUST_BACKTRACE: full
           CARGO_INCREMENTAL: 0

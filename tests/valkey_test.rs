@@ -15,13 +15,7 @@ use tokio::{
     time::timeout,
 };
 
-const CONFIG: &str = "save \"\"\n
-appendonly no\n
-user default off\n
-user probe on >fixture-secret ~dbpulse:* -@all +ping +set +get +del\n
-user no-write on >fixture-secret ~dbpulse:* -@all +ping +get\n
-user no-cleanup on >fixture-secret ~dbpulse:* -@all +ping +set +get\n
-user inspect on >fixture-secret ~dbpulse:* -@all +keys +ttl\n";
+const CONFIG: &str = include_str!("fixtures/valkey.conf");
 
 fn monitor(dsn: &str, metrics_port: u16) -> Child {
     Command::new(env!("CARGO_BIN_EXE_dbpulse"))
@@ -79,15 +73,18 @@ fn assert_operation(pulse: &serde_json::Value, operation: &str, status: &str) {
 #[ignore = "requires a Docker-compatible Testcontainers socket"]
 async fn valkey_authenticated_health_and_failures() {
     let config = "/tmp/dbpulse-valkey.conf";
+    // Docker may reallocate an automatically published port on restart.
+    // Pin this fixture's port so the monitor keeps the same endpoint.
+    let port = pick_free_port();
     let container = GenericImage::new("docker.io/valkey/valkey", "9.2.2")
         .with_exposed_port(6379.tcp())
         .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+        .with_mapped_port(port, 6379.tcp())
         .with_copy_to(config, CONFIG.as_bytes().to_vec())
         .with_cmd(["valkey-server", config])
         .start()
         .await
         .expect("start Valkey fixture");
-    let port = container.get_host_port_ipv4(6379.tcp()).await.unwrap();
     let metrics_port = pick_free_port();
     let dsn = format!("valkey://probe:fixture-secret@tcp(127.0.0.1:{port})/0");
     let mut child = monitor(&dsn, metrics_port);

@@ -253,3 +253,56 @@ async fn probe(connection: &mut MultiplexedConnection) -> Result<()> {
     .await;
     read
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use testcontainers::{
+        GenericImage, ImageExt,
+        core::{IntoContainerPort, WaitFor},
+        runners::AsyncRunner,
+    };
+
+    /// Exercise the production driver in a test process that exits normally
+    /// so LLVM records coverage. The CLI tests kill their long-running child.
+    #[tokio::test]
+    #[ignore = "requires a Docker-compatible Testcontainers socket"]
+    async fn valkey_driver_fixture() {
+        let config = "/tmp/dbpulse-valkey.conf";
+        let fixture = GenericImage::new("docker.io/valkey/valkey", "9.2.2")
+            .with_exposed_port(6379.tcp())
+            .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+            .with_copy_to(
+                config,
+                include_bytes!("../../tests/fixtures/valkey.conf").to_vec(),
+            )
+            .with_cmd(["valkey-server", config])
+            .start()
+            .await
+            .expect("start coverage fixture");
+        let port = fixture.get_host_port_ipv4(6379.tcp()).await.unwrap();
+        let tls = TlsConfig::default();
+        for (credentials, expected_error) in [
+            ("probe:fixture-secret", None),
+            ("probe:wrong-password", Some("authentication")),
+            ("no-write:fixture-secret", Some("query")),
+            ("no-cleanup:fixture-secret", None),
+        ] {
+            let dsn =
+                dsn::parse(&format!("valkey://{credentials}@tcp(127.0.0.1:{port})/0")).unwrap();
+            validate(&dsn, &tls).unwrap();
+            let result = timeout(Duration::from_secs(5), test_rw(&dsn, &tls))
+                .await
+                .expect("bounded driver probe");
+            if let Some(kind) = expected_error {
+                let error = result.expect_err("probe should fail");
+                assert_eq!(crate::timing::driver_error_type(&error), Some(kind));
+            } else {
+                let health = result.expect("probe should succeed");
+                assert!(!health.read_only);
+            }
+        }
+    }
+}
