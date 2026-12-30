@@ -1,65 +1,144 @@
 [![Build Status](https://github.com/nbari/dbpulse/actions/workflows/build.yml/badge.svg)](https://github.com/nbari/dbpulse/actions/workflows/build.yml)
-[![Test Status](https://github.com/nbari/dbpulse/actions/workflows/test.yml/badge.svg)](https://github.com/nbari/dbpulse/actions/workflows/test.yml)
 [![Coverage](https://codecov.io/gh/nbari/dbpulse/graph/badge.svg?token=I7X5VOMML6)](https://codecov.io/gh/nbari/dbpulse)
 [![Crates.io](https://img.shields.io/crates/v/dbpulse.svg)](https://crates.io/crates/dbpulse)
-[![License](https://img.shields.io/crates/l/dbpulse.svg)](https://github.com/nbari/dbpulse/blob/master/LICENSE)
+[![License](https://img.shields.io/crates/l/dbpulse.svg)](https://github.com/nbari/dbpulse/blob/main/LICENSE)
 [![GHCR](https://ghcr-badge.egpl.dev/nbari/dbpulse/latest_tag?trim=major&label=latest)](https://github.com/nbari/dbpulse/pkgs/container/dbpulse)
 
-# dbpulse 🩺
+# dbpulse
 
-A lightweight database health monitoring tool that continuously tests database availability for read and write operations. It exposes Prometheus-compatible metrics for monitoring database health, performance, and operational metrics.
+**Can a new client connect, write a row and read it back right now?** dbpulse
+checks PostgreSQL, MySQL and MariaDB every 30 seconds by default. Every check
+opens a fresh SQLx connection, verifies a write and tests transaction rollback.
 
-## Overview
+A server can answer queries while rejecting writes. A driver upgrade can also
+make connections slower while the database looks healthy. dbpulse measures
+each step from the client and exports [Prometheus metrics](#metrics) and
+[JSON logs](#json-logs).
 
-Like a paramedic checking for a pulse, `dbpulse` performs quick vital sign checks on your database. It goes beyond simple connection tests by performing real database operations (INSERT, SELECT, UPDATE, DELETE, transaction rollback) at regular intervals to verify that your database is truly alive and accepting writes, not just accepting connections.
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Investigate latency](#investigate-latency) · [Grafana](grafana/README.md) · [Deployment](#deployment)
 
-**Quick Pulse Check:** Is the database responsive and healthy? ✅
-**Vital Signs:** Latency, errors, read-only status, replication lag 📊
-**Emergency Indicators:** Blocking queries, locked tables, connectivity issues 🚨
+## Quick start
 
-This is particularly useful for:
+Install the [published binary](https://github.com/nbari/dbpulse/releases/latest)
+or build it with `cargo install dbpulse --locked`. Use a dedicated monitoring
+database and a user with [permission to manage the probe table](#database-permissions).
+dbpulse writes to `dbpulse_rw` and periodically drops and recreates it.
 
-- **Galera Clusters** - Detecting HALT/LOCK cases where DDL statements stall the cluster or flow-control prevents COMMITS/WRITES
-- **Read-Only Detection** - Identifying when databases enter read-only mode (replicas, maintenance, failover scenarios)
-- **Replication Monitoring** - Tracking replication lag on replica databases
-- **Lock Detection** - Identifying blocking queries that prevent other operations
-- **Performance Monitoring** - Measuring query latency, connection times, and operation throughput
-
-The tool protects itself from hanging on locked tables using configurable timeouts (5s statement timeout, 2s lock timeout), ensuring the health probe remains responsive.
-
-## Quick Start
+Choose one endpoint and replace the example credentials.
 
 ```sh
 # PostgreSQL
 dbpulse --dsn "postgres://user:password@tcp(localhost:5432)/dbpulse"
 
-# MySQL/MariaDB
+# MySQL or MariaDB
 dbpulse --dsn "mysql://user:password@tcp(localhost:3306)/dbpulse"
-
-# With custom interval and range
-dbpulse --dsn "postgres://user:pass@tcp(db.example.com:5432)/dbpulse" \
-  --interval 60 \
-  --range 1000 \
-  --port 9300
 ```
 
-Access metrics at `http://localhost:9300/metrics`
+In a second terminal, check the latest result.
+
+```sh
+curl -fsS http://localhost:9300/metrics | grep '^dbpulse_pulse '
+```
+
+| Result | Meaning |
+|---|---|
+| `dbpulse_pulse 1` | The last read/write check passed. |
+| `dbpulse_pulse 0` | The check failed, the backend is read-only, or the first check is still pending. |
+| Scrape fails | Check the monitor process, listen address and network path. |
+
+## How it works
+
+![Each check opens a new connection, runs SELECT 1 and checks writability. A verified read-back and rollback produce pulse 1. A failed check or read-only server produces pulse 0.](.github/diagrams/pulse.svg)
+
+1. **Connect.** Start a new session, including authentication and any configured
+   TLS negotiation. The full connection path runs on every pulse.
+2. **Measure a round trip.** Run `SELECT 1` on that session, configure session
+   timeouts and read the server version, host, uptime and replication state.
+   A read-only backend returns a failed write check without attempting a write.
+3. **Verify writes.** Upsert a timestamp and UUID, then read them back. In a
+   separate transaction, update a row, roll back and verify the change is gone.
+   [Concurrent writers](#running-multiple-instances) can share the table.
+4. **Report.** Collect optional metadata, close the session and emit the result.
+   Prometheus scrapes read the recorded metrics without triggering a database check.
+
+One deadline covers the check, including setup. It is the larger of five
+seconds and `--interval`. The session requests a five-second statement timeout
+and a two-second lock timeout. Each check uses the remaining interval for
+sleep. An overrun gets a one-second pause before the next attempt.
+
+Table and database sizes refresh every five minutes by default, and after
+recovery or a backend change. Row estimates refresh on writable checks.
+PostgreSQL creates the cleanup index only when it is missing. See
+[table cleanup](#table-cleanup) for the hourly DDL check.
+
+## Investigate latency
+
+Compare `connect`, the time to establish a new session, with `ping`, the time
+to run `SELECT 1` on that same session. A change in one timing helps narrow
+the investigation. Confirm the cause with a controlled comparison.
+
+![If only connect rises, inspect client versions, DNS, TLS and authentication. If ping rises too, compare network and backend load. For slow writes, inspect locks, replication and storage.](.github/diagrams/latency.svg)
+
+A [SQLx connection regression](https://github.com/transact-rs/sqlx/pull/4336#issuecomment-5503876280)
+illustrates why fresh connections matter. In a separate local MariaDB 12
+test, changing only Rustls from 0.23.46 to 0.23.49 moved the median TLS
+connection time from **1.75 ms to 3.57 ms** across 18 samples per build.
+These numbers describe one fixture. Compare your deployment with its own baseline.
+
+- Import [dashboard.json](grafana/dashboard.json) and select a job and instance.
+  Compare the client build and backend host around the time of the change.
+- Check failed attempts and sample counts alongside successful latency.
+  An operation that times out drops out of the success histogram.
+- Use `--detailed` to inspect an individual pulse. The [Grafana guide](grafana/README.md)
+  explains the optional [regression alert](grafana/alerts.yml) and how to
+  [compare releases](grafana/README.md#compare-releases) on test fixtures.
+
+### TLS and certificate timing
+
+The SQLx session reports the negotiated TLS version and cipher. A separate
+short-lived connection inspects the certificate because SQLx does not expose
+the peer certificate. This probe measures TCP setup and Rustls negotiation
+separately and runs no SQL.
+
+Only certificate metadata is cached, keyed by host and port. The default
+TTL is one hour. Set `DBPULSE_TLS_CERT_CACHE_TTL=0` to probe on every TLS
+check. Cache hits add no handshake samples. The probe has a three-second
+budget and skips work with less than 250 ms left in the check.
+
+The probe follows the DSN verification mode. `verify-ca` checks the certificate
+chain, `verify-full` also checks the hostname, and `require` encrypts without
+verifying the certificate. Probe failures increment
+`dbpulse_tls_cert_probe_errors_total`. MySQL and MariaDB can also report
+expiry through `Ssl_server_not_after`.
+
+### JSON logs
+
+Each completed check writes one JSON record to stdout. A writable check and
+a read-only check might produce these lines.
+
+```jsonl
+{"runtime_ms":42,"time":"2026-12-30T09:08:52+00:00","version":"18.4","uptime_seconds":3600}
+{"runtime_ms":8,"time":"2026-12-30T09:09:22+00:00","version":"18.4","read_only":true,"read_only_reason":"Transaction read-only mode enabled"}
+```
+
+With `--detailed`, the record includes an `operations` array. Each entry looks
+like `{"operation":"connect","status":"success","duration_ms":5.42}`.
+Retries produce separate entries. The transaction test includes begin and
+rollback, so adding the durations can exceed the overall runtime.
 
 ## Usage
-
-### Command-Line Options
 
 ```
 dbpulse [OPTIONS] --dsn <DSN>
 ```
 
-#### Required Options
+### Required option
 
 | Option | Environment Variable | Description |
 |--------|---------------------|-------------|
 | `-d, --dsn <DSN>` | `DBPULSE_DSN` | Database connection string (see DSN Format below) |
 
-#### Optional Settings
+### Optional settings
 
 | Option | Environment Variable | Default | Description |
 |--------|---------------------|---------|-------------|
@@ -72,20 +151,20 @@ dbpulse [OPTIONS] --dsn <DSN>
 | `--size-interval <SECONDS>` | `DBPULSE_SIZE_INTERVAL` | `300` | Minimum time between table and database size queries, `0` for every check |
 | N/A | `DBPULSE_TLS_CERT_CACHE_TTL` | `3600` | TLS certificate cache TTL in seconds (0 to disable caching) |
 
-### DSN Format
+### DSN format
 
-The Data Source Name (DSN) follows this format:
+Use a connection string in the following form.
 
 ```
 <driver>://<user>:<password>@tcp(<host>:<port>)/<database>[?param1=value1&param2=value2]
 ```
 
-**Supported drivers:** `postgres`, `mysql`
+Use `postgres` or `postgresql` for PostgreSQL and `mysql` for MySQL or MariaDB.
 
-**PostgreSQL compatibility:** PostgreSQL 14 or newer is supported. Automated
+PostgreSQL 14 or newer is supported. Automated
 integration tests run against PostgreSQL 18.
 
-#### Basic Examples
+#### Examples
 
 ```sh
 # PostgreSQL
@@ -101,9 +180,9 @@ postgres://admin:pass@tcp(10.0.1.50:5433)/dbpulse
 postgres://user:pass@unix(/var/run/postgresql)/dbpulse
 ```
 
-#### TLS/SSL Parameters
+#### TLS parameters
 
-Configure TLS directly in the DSN query string:
+Set TLS options in the DSN query string.
 
 | Parameter | Values | Description |
 |-----------|--------|-------------|
@@ -112,13 +191,12 @@ Configure TLS directly in the DSN query string:
 | `sslcert` or `ssl-cert` | `/path/to/client.crt` | Client certificate (mutual TLS) |
 | `sslkey` or `ssl-key` | `/path/to/client.key` | Client private key (mutual TLS) |
 
-**TLS Mode Details:**
 - `disable` - No encryption (plaintext)
 - `require` - Encrypted connection, no certificate verification
 - `verify-ca` - Verify server certificate against CA
 - `verify-full` - Verify certificate and hostname match
 
-#### TLS Examples
+#### TLS examples
 
 ```sh
 # PostgreSQL with TLS required
@@ -134,244 +212,19 @@ dbpulse --dsn "mysql://user:pass@tcp(db.example.com:3306)/dbpulse?sslmode=verify
 dbpulse --dsn "postgres://user:pass@tcp(db.example.com:5432)/dbpulse?sslmode=verify-full&sslrootcert=/etc/ssl/ca.crt&sslcert=/etc/ssl/client.crt&sslkey=/etc/ssl/client.key"
 ```
 
-### Environment Variables
+### Environment variables
 
-All options can be set via environment variables:
+All options also accept environment variables. For example, to spread
+monitor starts over ten seconds and log operation timings, run
 
 ```sh
-export DBPULSE_DSN="postgres://user:pass@tcp(localhost:5432)/dbpulse"
-export DBPULSE_INTERVAL=60
-export DBPULSE_PORT=9300
-export DBPULSE_RANGE=1000
-export DBPULSE_TLS_CERT_CACHE_TTL=3600  # Cache TLS certificate for 1 hour (default)
-
-dbpulse  # Uses environment variables
+export DBPULSE_DSN="postgres://monitor:secret@tcp(db.example.com:5432)/dbpulse?sslmode=verify-full"
+export DBPULSE_JITTER=10
+export DBPULSE_DETAILED=true
+dbpulse
 ```
 
-**TLS Certificate Caching Examples:**
-```sh
-# Production: Check certificate every 30 minutes
-export DBPULSE_TLS_CERT_CACHE_TTL=1800
-
-# Stable environments: Check once per day
-export DBPULSE_TLS_CERT_CACHE_TTL=86400
-
-# Testing: Disable cache (probe every health check)
-export DBPULSE_TLS_CERT_CACHE_TTL=0
-
-# Default: Check once per hour (if not set)
-# No need to set, 3600 is automatic
-```
-
-### Complete Examples
-
-**Production PostgreSQL with TLS:**
-```sh
-dbpulse \
-  --dsn "postgres://monitor:secret@tcp(prod-db.example.com:5432)/dbpulse?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-bundle.crt" \
-  --interval 30 \
-  --port 9300 \
-  --range 1000
-```
-
-**MySQL Cluster Monitoring:**
-```sh
-dbpulse \
-  --dsn "mysql://healthcheck:pass@tcp(galera-lb.internal:3306)/dbpulse" \
-  --interval 15 \
-  --listen "0.0.0.0" \
-  --port 8080
-```
-
-**Development Setup:**
-```sh
-dbpulse --dsn "postgres://postgres:postgres@tcp(localhost:5432)/dbpulse" -i 10 -r 50
-```
-
-## How It Works
-
-dbpulse performs database health checks in a simple, repeating cycle:
-
-### 1. Configuration from DSN
-
-All TLS/SSL settings come from the DSN query parameters (no separate flags):
-
-```bash
-# TLS configuration is in the DSN string
---dsn "postgres://user:pass@host:5432/dbpulse?sslmode=verify-full&sslrootcert=/etc/ssl/ca.crt"
-```
-
-The DSN parser extracts `sslmode`, `sslrootcert`, `sslcert`, and `sslkey` parameters into a `TlsConfig` struct used for both database and certificate connections.
-
-### 2. Health Check Cycle
-
-Every interval (default: 30 seconds), dbpulse runs one iteration. Time runs
-downwards; everything between the connect and the sleep happens inside a single
-deadline, and the branches show where a check ends early or does extra work.
-
-```mermaid
-sequenceDiagram
-    participant L as dbpulse
-    participant DB as Database
-
-    Note over L,DB: one check, one deadline
-    L->>DB: connect, SELECT 1, session timeouts
-    L->>DB: version, uptime, replication lag
-    alt read-only or in recovery
-        DB-->>L: pulse 0, no write attempted
-    else accepting writes
-        L->>DB: INSERT, then SELECT to verify
-        L->>DB: transaction rollback test
-        L->>DB: delete rows older than 1 hour
-        L->>DB: DROP TABLE now and then, exercises DDL
-    end
-    L->>DB: certificate probe, cached 1 hour
-    Note over L,DB: metrics, JSON line, then sleep
-```
-
-Each check opens a fresh SQLx connection. Compare `connect` with `ping`, a
-single `SELECT 1` on that session. A jump in connection time while ping stays
-flat can point to authentication, TLS, DNS or a client library change. Check
-the backend and the client build in the [Grafana dashboard](grafana/README.md)
-before attributing the change to one component.
-
-Table and database sizes refresh every five minutes by default and on a backend
-change or recovery. Row estimates still refresh each writable check. PostgreSQL
-checks for the cleanup index with the server metadata and creates it only when
-missing. The certificate probe runs once per cache TTL, one hour by
-default. The `DROP TABLE` needs both the first minute of an hour *and* a
-`5`-in-`range` draw, so at the defaults it fires roughly once every ten hours,
-and with `--range 1000` about once every four days.
-
-**Connection #1 - Database Operations (SQLx):**
-- Connects with proper TLS verification based on `sslmode`
-- Executes write test (INSERT/UPDATE with unique UUID)
-- Verifies read operation (SELECT to confirm data)
-- Collects metrics (table size, replication lag, blocking queries)
-- Queries TLS info from database (`pg_stat_ssl` or `SHOW STATUS LIKE 'Ssl%'`)
-
-**Connection #2 - Certificate Inspection (Probe) - CACHED:**
-- Opens separate TLS connection to database server
-- Performs STARTTLS negotiation (protocol-specific)
-- Extracts certificate metadata (subject, issuer, expiry date)
-- Closes immediately (no database queries)
-- **Cached by default**: Probe runs once per hour (configurable via `DBPULSE_TLS_CERT_CACHE_TTL`)
-- Cache key: `host:port` combination
-- Reduces from 120 probes/hour to 1 probe/hour with default settings
-
-Both connections use the same TLS configuration from the DSN, and the probe
-applies exactly the checks the real connection applies. Under `verify-ca` and
-`verify-full` the probe validates the certificate chain against the configured
-CA (or the bundled WebPKI roots) before trusting the metadata it reports, so
-`dbpulse_tls_cert_expiry_days` cannot be spoofed by anything in the network
-path. Hostname verification follows the mode as well: only `verify-full`
-requires the certificate to name the host, matching the driver, so a
-`verify-ca` deployment using an internal CA still reports certificate expiry.
-Under `require` there is no trust anchor to check against, so the probe
-inspects the certificate without validating it. A probe that fails verification
-increments `dbpulse_tls_cert_probe_errors_total` and leaves the certificate
-metrics unset rather than reporting unverified values.
-
-**Why two connections?** SQLx doesn't expose peer certificates from its internal TLS stream, so certificate metadata must be extracted separately.
-
-### 3. Certificate Caching
-
-**Default behavior (1 hour cache):**
-- First health check: Both Connection #1 and #2 execute (~100-150ms)
-- Subsequent checks (for 1 hour): Only Connection #1 executes (~50-80ms)
-- After 1 hour: Cache expires, Connection #2 runs again
-
-**Customizing cache TTL:**
-```bash
-# Check certificate every 30 minutes
-export DBPULSE_TLS_CERT_CACHE_TTL=1800
-
-# Check certificate once per day
-export DBPULSE_TLS_CERT_CACHE_TTL=86400
-
-# Disable caching (probe every iteration - not recommended)
-export DBPULSE_TLS_CERT_CACHE_TTL=0
-```
-
-**Performance impact:**
-- Default (30s interval, 1h cache): 95% reduction in TLS probe connections
-- Memory overhead: ~200 bytes per cached certificate
-- Thread-safe: Uses `Arc<RwLock<HashMap>>` for concurrent access
-
-### 4. Metrics Export
-
-Results are merged and exposed as Prometheus metrics on `/metrics`:
-- Health status, latency, error rates
-- TLS version, cipher suite (from Connection #1)
-- Certificate expiry days (from Connection #2, cached)
-
----
-
-### 5. Pulse Line on stdout
-
-Each completed check prints one JSON line, intended for log collection:
-
-```json
-{"runtime_ms":42,"time":"2026-09-01T09:08:52Z","version":"18.4 (Debian 18.4-1.pgdg13+1)","uptime_seconds":3600}
-```
-
-`uptime_seconds`, `tls_version` and `tls_cipher` appear when the database
-reports them. When the server is not accepting writes, two more fields appear:
-
-```json
-{"runtime_ms":39,...,"read_only":true,"read_only_reason":"Transaction read-only mode enabled"}
-```
-
-Both are omitted while the database is writable.
-
-With `--detailed`, the same JSON record includes an `operations` array. Each
-entry looks like `{"operation":"connect","status":"success","duration_ms":5.42}`.
-Retries produce separate entries. The transaction test includes its begin and
-rollback timings, so adding the durations can exceed the overall runtime.
-Use `--jitter 10` to spread simultaneous monitor starts across up to ten seconds.
-The metrics server starts immediately. The pulse stays at zero until success.
-
-## What It Monitors
-
-### Health Check Operations (The Pulse Check 🩺)
-
-Every interval, dbpulse performs a quick vital signs check:
-
-1. **Connection Test** ⚡ - Establishes database connection with timeouts
-2. **Version Check** 🔍 - Retrieves database version
-3. **Read-Only Detection** 🔒 - Checks if database accepts writes
-4. **Write Operation** ✍️ - `INSERT` or `UPDATE` with unique ID and UUID
-5. **Read Verification** ✅ - `SELECT` to verify written data matches
-6. **Transaction Test** 🔄 - Tests rollback capability
-7. **Cleanup** 🧹 - Deletes old records (keeps table size bounded)
-
-**Timeout Protection:**
-- Whole check: bounded by the configured `--interval`, never less than 5s
-- PostgreSQL: 5s statement timeout, 2s lock timeout
-- MySQL/MariaDB: 5s max execution time, 2s lock wait timeout
-
-The server-side statement and lock timeouts prevent the probe from hanging on
-locked tables. They are applied with `SET SESSION` and so only take effect once
-a connection exists; the client-side deadline additionally bounds the TCP
-connect and TLS handshake, so a server that accepts connections and then goes
-silent is reported as a `timeout` error instead of stalling the monitoring loop.
-
-**Backoff:** if a check overruns the interval, the loop still pauses for at
-least one second before the next one. dbpulse never runs checks back to back,
-so a struggling database is not hammered by its own health probe.
-
-### Operational Metrics (Best-effort)
-
-In addition to health checks, dbpulse collects:
-
-- **Replication Lag** - For replica databases only (PostgreSQL: `pg_last_xact_replay_timestamp()`, MySQL: `SHOW REPLICA STATUS`)
-- **Blocked Sessions** - Count of sessions currently waiting on a lock
-- **Database Size** - Total database size in bytes
-- **Table Size** - Monitoring table size and row count
-- **Connection Duration** - How long connections are held open
-- **TLS Handshake Time** - When TLS is enabled
-
-All operational metrics use `if let Ok(...)` pattern - they never fail the health check.
+The metrics listener starts immediately, even when the first check is delayed.
 
 ## Metrics
 
@@ -438,25 +291,13 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 | `dbpulse_tls_cert_expiry_days` | Gauge | Days until TLS certificate expiration (negative if expired) |
 | `dbpulse_tls_cert_probe_errors_total` | Counter | Failed certificate probes by stage (labels: `database`, `error_type`) |
 
-Health counters are initialized at startup, so an alert such as `dbpulse_pulse == 0`
-matches a real series from the very first scrape even if the database was never
-reachable. Most metrics carry a `database` label (`mysql` or `postgres`); the
-process-level ones — `dbpulse_pulse`, `dbpulse_runtime`,
-`dbpulse_connection_duration_seconds` and `dbpulse_panics_recovered_total` —
-describe dbpulse itself and are unlabelled.
+The pulse and alert counters exist from the first scrape. Most series carry
+`database="postgres"` or `database="mysql"`. The pulse, total runtime,
+connection hold time and panic count are process-wide. Current server gauges
+disappear when the backend becomes unreachable. A missing replication lag
+can mean a primary server or unavailable replication data.
 
-Labelled metrics only export a line once a label combination exists. The
-combinations needed for alerting (`dbpulse_iterations_total`,
-`dbpulse_errors_total`, `dbpulse_database_readonly`, `dbpulse_operation_attempts_total`,
-`dbpulse_last_success_timestamp_seconds`, `dbpulse_runtime_last_milliseconds`,
-`dbpulse_table_recreated_total`, `dbpulse_rw_row_contention_total` and
-`dbpulse_table_maintenance_errors_total`) are pre-created for the monitored
-database. Others — such as `dbpulse_replication_lag_seconds` on a standalone
-server — appear only when they become meaningful.
-
-For complete documentation, PromQL examples, and alert rules, see [grafana/README.md](grafana/README.md).
-
-### Key Metrics Examples
+### PromQL examples
 
 ```promql
 # Database health
@@ -483,10 +324,10 @@ dbpulse_tls_cert_expiry_days
 dbpulse_database_host_info
 
 # Certificates expiring within 30 days
-dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days > 0
+dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days >= 0
 ```
 
-### Example Alerts
+### Example alerts
 
 ```yaml
 - alert: DatabaseDown
@@ -508,7 +349,7 @@ dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days > 0
     severity: critical
 
 - alert: TLSCertificateExpiringSoon
-  expr: dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days > 0
+  expr: dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days >= 0
   for: 1h
   labels:
     severity: warning
@@ -526,12 +367,12 @@ dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days > 0
     description: "Database {{ $labels.database }} TLS certificate expired {{ $value | abs }} days ago"
 ```
 
+## Database permissions
 
-## Database Permissions
+Set up a dedicated database and user. Replace the example password and restrict the MySQL account host to your monitor where possible.
 
-The monitoring user needs specific permissions for database operations.
+### PostgreSQL
 
-**PostgreSQL:**
 ```sql
 -- Create monitoring database
 CREATE DATABASE dbpulse;
@@ -541,18 +382,15 @@ CREATE USER dbpulse WITH PASSWORD 'secret';
 
 -- Grant database access
 GRANT CONNECT ON DATABASE dbpulse TO dbpulse;
-GRANT CREATE ON DATABASE dbpulse TO dbpulse;
 
 -- Grant schema access
 \c dbpulse
 GRANT USAGE ON SCHEMA public TO dbpulse;
 GRANT CREATE ON SCHEMA public TO dbpulse;
-
--- Allow table creation and operations
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO dbpulse;
 ```
 
-**MySQL/MariaDB:**
+### MySQL and MariaDB
+
 ```sql
 -- Create monitoring database
 CREATE DATABASE dbpulse;
@@ -562,52 +400,24 @@ CREATE USER 'dbpulse'@'%' IDENTIFIED BY 'secret';
 
 -- Grant specific permissions (recommended)
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP ON dbpulse.* TO 'dbpulse'@'%';
-GRANT REPLICATION CLIENT ON *.* TO 'dbpulse'@'%';  -- For replication lag monitoring
-GRANT PROCESS ON *.* TO 'dbpulse'@'%';             -- For blocking query detection
 
-FLUSH PRIVILEGES;
+-- Optional metadata permissions depend on the server and version.
+-- GRANT REPLICATION CLIENT ON *.* TO 'dbpulse'@'%';  -- MySQL replication status
+-- GRANT REPLICA MONITOR ON *.* TO 'dbpulse'@'%';    -- MariaDB 12 replication status
+-- GRANT PROCESS ON *.* TO 'dbpulse'@'%';            -- Other sessions
 ```
 
-**Alternative: GRANT ALL PRIVILEGES**
+The monitor always issues `CREATE TABLE IF NOT EXISTS`. Allow it to manage
+its own table even if you pre-create it. On PostgreSQL, the role that owns the
+table can create its index and perform periodic drops. Replication and blocked
+session queries can require additional privileges. See the [MariaDB replication status reference](https://mariadb.com/docs/server/reference/sql-statements/administrative-sql-statements/show/show-replica-status) for version-specific grants.
 
-While `GRANT ALL PRIVILEGES` is simpler, it has security implications:
-```sql
--- MySQL/MariaDB - NOT RECOMMENDED for production
-GRANT ALL PRIVILEGES ON dbpulse.* TO 'dbpulse'@'%';
-FLUSH PRIVILEGES;
-```
-
-**Constraints and security concerns:**
-- ⚠️ Grants excessive permissions including `ALTER`, `INDEX`, `REFERENCES`, `LOCK TABLES`, and more
-- ⚠️ User can modify table structure, which dbpulse doesn't need
-- ⚠️ Violates principle of least privilege
-- ⚠️ May fail security audits or compliance requirements
-- ✅ Use specific permissions above for production environments
-
-**Minimal Permissions (if table exists):**
-If the `dbpulse_rw` table is already created, only these are needed:
-```sql
--- PostgreSQL
-GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE dbpulse_rw TO dbpulse;
-
--- MySQL
-GRANT SELECT, INSERT, UPDATE, DELETE ON dbpulse.dbpulse_rw TO 'dbpulse'@'%';
-```
-
-**Connection string with default database:**
-```sh
-# PostgreSQL
-dbpulse --dsn "postgres://dbpulse:secret@tcp(localhost:5432)/dbpulse"
-
-# MySQL/MariaDB
-dbpulse --dsn "mysql://dbpulse:secret@tcp(localhost:3306)/dbpulse"
-```
-
-## Monitoring Table
+## Monitoring table
 
 dbpulse creates and manages a table named `dbpulse_rw` with this schema:
 
-**PostgreSQL:**
+### PostgreSQL schema
+
 ```sql
 CREATE TABLE IF NOT EXISTS dbpulse_rw (
     id INT NOT NULL PRIMARY KEY,
@@ -619,7 +429,8 @@ CREATE TABLE IF NOT EXISTS dbpulse_rw (
 CREATE INDEX IF NOT EXISTS idx_dbpulse_rw_t2 ON dbpulse_rw(t2);
 ```
 
-**MySQL/MariaDB:**
+### MySQL and MariaDB schema
+
 ```sql
 CREATE TABLE IF NOT EXISTS dbpulse_rw (
     id INT NOT NULL,
@@ -632,81 +443,53 @@ CREATE TABLE IF NOT EXISTS dbpulse_rw (
 ) ENGINE=InnoDB;
 ```
 
-### Table Cleanup
+### Table cleanup
 
-The table is automatically maintained:
-- **Every check**: records whose `t2` is older than 1 hour are deleted (`LIMIT 10000` per check)
-- **Bounded growth**: writes are upserts over the ID space `0..range`, so the table holds at most `range` rows, and in practice roughly one row per check within the retention window. A default deployment keeps it in the tens of kilobytes
-- **Periodic drop**: at minute 0, with a 5-in-`range` chance per check and a row count below 100k, the table is dropped and recreated on the next check
+Every writable check removes up to 10,000 rows older than an hour. The upsert
+refreshes `t2` so active rows remain eligible for read-back.
 
-The periodic drop exercises DDL. Index creation, cleanup, count and drop
-failures increment `dbpulse_table_maintenance_errors_total`. These steps are
-best effort. A returned maintenance error leaves the successful read/write
-result intact. Exhausting the overall check deadline still fails the pulse.
+During minute zero of each hour, a random ID below five triggers an exact
+count. If the table contains fewer than 100,000 rows, dbpulse drops it and
+recreates it on the next writable check. This exercises DDL and can reveal
+lock waits or Galera stalls. At the defaults, two checks per hour each have
+a 5% chance of triggering the count. An interval that always misses minute
+zero skips the drop entirely.
 
-Note how infrequent those two conditions make it. At the defaults two checks
-fall inside minute 0 and each has a 5-in-100 chance, so a drop happens roughly
-once every ten hours; with `--range 1000` it is closer to once every four days,
-because the chance is `5/range`. Raising `--range` to separate instances also
-makes the DDL check rarer. The gate reads the wall-clock minute rather than
-tracking elapsed time, so an interval that divides an hour with a non-zero
-offset never sees minute 0 at all: `--interval 1800` starting at minute 15 lands
-on 15, 45, 15, ... and never drops.
+Failed index creation, cleanup, count and drop operations increment
+`dbpulse_table_maintenance_errors_total`. These steps are best effort.
+Exhausting the overall deadline still fails the pulse.
 
-### Running Multiple Instances
+### Running multiple instances
 
-All instances against the same database share the table `dbpulse_rw`; the name
-is not configurable. `--range` bounds the **row IDs** an instance writes: each
-check picks a random ID in `0..range`, so it caps how large the table grows —
-it does **not** give each instance a private slice of IDs.
+All monitors on the same database share `dbpulse_rw`. Each chooses a random
+row ID from zero up to, but excluding, `--range`. A larger range reduces
+collisions. The ranges always overlap.
 
-```sh
-# Both instances use the table dbpulse_rw in the same database.
-dbpulse --dsn "postgres://user:pass@tcp(db:5432)/dbpulse" --range 1000
-dbpulse --dsn "postgres://user:pass@tcp(db:5432)/dbpulse" --range 2000
-```
-
-Because every range starts at zero, two instances *will* occasionally pick the
-same ID. If the second overwrites the row in the window between the first
-instance's write and its read-back, the first counts
-`dbpulse_rw_row_contention_total{database}` and continues rather than reporting
-a failure — the row it wrote is gone, but the database did nothing wrong. A
-read-back that returns data *older* than what was written is still a hard
-failure, since no concurrent writer can explain it.
-
-A high contention rate means `--range` is too small for the number of
-instances; a nonzero value on a single-instance deployment means something else
-is writing to the table.
-
-Because the table is shared, one instance's periodic drop can land while another
-is mid-check. That instance recreates the table and retries once rather than
-reporting a failure, and counts the event on
-`dbpulse_table_recreated_total{database}`. A nonzero value on a single-instance
-deployment means something other than dbpulse is dropping the table.
-
-Maintenance that fails outright — the periodic row count or `DROP TABLE` being
-refused, for example by a permission change — is counted on
-`dbpulse_table_maintenance_errors_total{database,operation}` rather than failing
-the health check.
+- If a different writer replaces the row before read-back, dbpulse counts
+  `dbpulse_rw_row_contention_total`. Reading an older timestamp still fails
+  the check.
+- If another monitor drops the table during the read/write cycle, dbpulse
+  recreates it and retries once. Watch `dbpulse_table_recreated_total` for
+  these recoveries.
 
 ## Deployment
 
-### Container Image
+### Container image
 
 Container images are automatically published to [GitHub Container Registry](https://github.com/nbari/dbpulse/pkgs/container/dbpulse) on each release.
 
-**Pull the image:**
+Pull the image with Podman.
 ```sh
 podman pull ghcr.io/nbari/dbpulse:latest
 ```
 
-**Run with Docker/Podman:**
+Use one of these examples with your database endpoint.
 ```sh
 # PostgreSQL
 podman run -d \
   --name dbpulse \
   -p 9300:9300 \
-  -e DBPULSE_DSN="postgres://user:password@host.docker.internal:5432/dbpulse" \
+  -e DBPULSE_DSN="postgres://user:password@tcp(host.containers.internal:5432)/dbpulse" \
   ghcr.io/nbari/dbpulse:latest
 
 # MySQL/MariaDB with TLS
@@ -719,11 +502,11 @@ docker run -d \
   ghcr.io/nbari/dbpulse:latest
 ```
 
-**Multi-architecture support:**
+The image supports both Linux architectures.
 - `linux/amd64` - x86_64 architecture
 - `linux/arm64` - ARM64 architecture (AWS Graviton, Apple Silicon, Raspberry Pi)
 
-### Systemd Service
+### Systemd service
 
 ```ini
 [Unit]
@@ -757,18 +540,29 @@ sudo systemctl status dbpulse
 
 ### Testing
 
-**Run all tests (unit, integration, TLS):**
+Run the full suite with Podman installed.
 ```bash
 just test
 ```
 
-**Run individual test suites:**
+Run individual suites with these commands.
 ```bash
 just unit-test         # Unit tests only
 just test-integration  # Integration tests (non-TLS)
 just test-tls          # TLS integration tests
+just test-failover     # Stop and restart each database
 ```
 
-For detailed documentation, see:
+See the testing guides for more detail.
 - [TLS_TESTING.md](TLS_TESTING.md) - TLS testing guide
 - [scripts/README.md](scripts/README.md) - Script documentation
+
+### Edit the diagrams
+
+Edit the [pulse](.github/diagrams/pulse.d2) or [latency](.github/diagrams/latency.d2)
+source and regenerate the SVGs with [D2](https://d2lang.com/).
+
+```sh
+d2 --layout elk --pad 22 .github/diagrams/pulse.d2 .github/diagrams/pulse.svg
+d2 --pad 22 .github/diagrams/latency.d2 .github/diagrams/latency.svg
+```
