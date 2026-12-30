@@ -19,8 +19,9 @@ each step from the client and exports [Prometheus metrics](#metrics) and
 
 ## Quick start
 
-Install the [published binary](https://github.com/nbari/dbpulse/releases/latest)
-or build it with `cargo install dbpulse --locked`. Use a dedicated monitoring
+Download a [release binary](https://github.com/nbari/dbpulse/releases/latest)
+for Linux (x86-64 or ARM64) or macOS (Apple Silicon). To build from source,
+run `cargo install dbpulse --locked`. Use a dedicated monitoring
 database and a user with [permission to manage the probe table](#database-permissions).
 dbpulse writes to `dbpulse_rw` and periodically drops and recreates it.
 
