@@ -15,7 +15,7 @@ make connections slower while the database looks healthy. dbpulse measures
 each step from the client and exports [Prometheus metrics](#metrics) and
 [JSON logs](#json-logs).
 
-[Quick start](#quick-start) · [How it works](#how-it-works) · [Investigate latency](#investigate-latency) · [Grafana](grafana/README.md) · [Deployment](#deployment)
+[Quick start](#quick-start) · [How it works](#how-it-works) · [Query sequence](#query-sequence) · [Investigate latency](#investigate-latency) · [Grafana](grafana/README.md) · [Deployment](#deployment)
 
 ## Quick start
 
@@ -71,6 +71,7 @@ after recovery or a backend change. Failed size queries retire the affected
 series until the next sample. The library keeps sampling on every writable
 check. Row estimates refresh on writable checks.
 PostgreSQL creates the cleanup index only when it is missing. See
+the [query sequence](#query-sequence) for the SQL behind each timing and
 [table cleanup](#table-cleanup) for the hourly DDL check.
 
 ## Investigate latency
@@ -371,6 +372,36 @@ dbpulse_tls_cert_expiry_days < 30 and dbpulse_tls_cert_expiry_days >= 0
     description: "Database {{ $labels.database }} TLS certificate expired {{ $value | abs }} days ago"
 ```
 
+## Query sequence
+
+Run with `--detailed` to match each operation to its duration and outcome.
+Start with `connect` and `ping`. If only `connect` slows down, the extra time
+was spent establishing the session, before dbpulse sent `SELECT 1`.
+
+![dbpulse opens a fresh connection and runs SELECT 1, sets timeouts and checks server mode. Read-only servers skip writes. Writable servers run an upsert, read-back, rollback test and cleanup. Both paths finish with TLS checks and reporting.](.github/diagrams/queries.svg)
+
+### What changes by engine
+
+The diagram abbreviates the SQL for the default table, `dbpulse_rw`. Each
+operation can cover several statements. The column headings link to the
+complete queries.
+
+| Operation | [PostgreSQL](src/queries/postgres.rs) | [MariaDB and MySQL](src/queries/mysql.rs) |
+|---|---|---|
+| `session_setup` | Set `statement_timeout` and `lock_timeout` | Try `max_execution_time`, then `max_statement_time` if needed. Set `innodb_lock_wait_timeout` |
+| `server_info` | Read `current_setting('transaction_read_only')` and check for the cleanup index with `to_regclass` | Read `VERSION()` and `CAST(@@read_only AS CHAR)` |
+| `replication` | Check `pg_is_in_recovery()`, WAL receive and replay positions, and replay time | Run `SHOW REPLICA STATUS`, falling back to `SHOW SLAVE STATUS` on a syntax error |
+| `blocked_sessions` | Count active lock waits in `pg_stat_activity` | Count lock waits in `information_schema.processlist` |
+| `insert` | `INSERT … ON CONFLICT (id) DO UPDATE` | `INSERT … ON DUPLICATE KEY UPDATE` |
+| `table_rows` | Read `pg_class.reltuples` | Read `information_schema.TABLES.table_rows` with a `COUNT(*)` fallback |
+| `table_size`, `database_size` | Call `pg_total_relation_size` and `pg_database_size` | Sum data and index lengths in `information_schema.TABLES` |
+| `tls_info` | Read this session from `pg_stat_ssl` | Run `SHOW STATUS LIKE 'Ssl%'` |
+
+If the database is missing, dbpulse attempts `CREATE DATABASE` and reconnects.
+If another monitor drops the table mid-check, dbpulse retries the write and
+rollback sequence once. The separate [certificate probe](#tls-and-certificate-timing)
+runs no SQL.
+
 ## Database permissions
 
 Set up a dedicated database and user. Replace the example password and restrict the MySQL account host to your monitor where possible.
@@ -563,10 +594,12 @@ See the testing guides for more detail.
 
 ### Edit the diagrams
 
-Edit the [pulse](.github/diagrams/pulse.d2) or [latency](.github/diagrams/latency.d2)
+Edit the [pulse](.github/diagrams/pulse.d2), [query sequence](.github/diagrams/queries.d2)
+or [latency](.github/diagrams/latency.d2)
 source and regenerate the SVGs with [D2](https://d2lang.com/).
 
 ```sh
 d2 --layout elk --pad 22 .github/diagrams/pulse.d2 .github/diagrams/pulse.svg
+d2 --pad 22 .github/diagrams/queries.d2 .github/diagrams/queries.svg
 d2 --pad 22 .github/diagrams/latency.d2 .github/diagrams/latency.svg
 ```
