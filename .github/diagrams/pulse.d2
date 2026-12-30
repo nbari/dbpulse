@@ -1,0 +1,46 @@
+direction: right
+
+classes: {
+  step: {
+    style: {
+      fill: "#EFF6FF"
+      stroke: "#2563AB"
+      font-color: "#12345B"
+      font-size: 23
+      border-radius: 12
+    }
+  }
+  passed: {
+    style: {
+      fill: "#DBF6ED"
+      stroke: "#0F8067"
+      font-color: "#095743"
+      font-size: 23
+      border-radius: 12
+    }
+  }
+  failed: {
+    style: {
+      fill: "#FFF0E7"
+      stroke: "#BD511C"
+      font-color: "#85380F"
+      font-size: 23
+      border-radius: 12
+    }
+  }
+}
+
+session: "Open a fresh connection\nNegotiate TLS if enabled\nAuthenticate" {class: step}
+ping: "Run SELECT 1\nCheck server mode" {class: step}
+rw: "Write and read back\nVerify rollback" {class: step}
+ok: "Pulse 1\nWritable" {class: passed}
+bad: "Pulse 0\nUnhealthy" {class: failed}
+
+session -> ping
+ping -> rw: Writable
+rw -> ok: Verified
+session -> bad: Connection failed
+ping -> bad: Read-only or error
+rw -> bad: Failed
+
+(* -> *)[*].style.font-size: 20

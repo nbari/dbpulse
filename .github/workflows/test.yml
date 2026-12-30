@@ -50,7 +50,7 @@ jobs:
         run: |
           jq -e '(.panels | length) == ([.panels[].id] | unique | length)' grafana/dashboard.json
           docker run --rm --entrypoint=/bin/promtool -v "$PWD/grafana:/rules:ro" -w /rules \
-            prom/prometheus:v3.5.0 test rules alerts.test.yml
+            prom/prometheus:v3.17.0 test rules alerts.test.yml
 
   test:
     name: Test

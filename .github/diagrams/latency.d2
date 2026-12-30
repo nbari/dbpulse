@@ -1,0 +1,44 @@
+direction: down
+
+classes: {
+  signal: {
+    style: {
+      fill: "#EDF4FF"
+      stroke: "#2965AD"
+      font-color: "#113961"
+      font-size: 21
+      border-radius: 12
+    }
+  }
+  inspect: {
+    style: {
+      fill: "#E4F6F2"
+      stroke: "#137C68"
+      font-color: "#0B5245"
+      font-size: 20
+      border-radius: 12
+    }
+  }
+}
+
+start: "Which timing changed?" {
+  style: {
+    fill: "#15365C"
+    font-color: "#FFFFFF"
+    stroke: "#15365C"
+    font-size: 24
+    bold: true
+    border-radius: 12
+  }
+}
+
+connect: "connect rises\nping stays flat" {class: signal}
+both: "connect and ping\nrise together" {class: signal}
+writes: "Only writes or\nrollback slow down" {class: signal}
+client: "Check client versions,\nDNS, TLS and authentication" {class: inspect}
+network: "Compare network latency,\nbackend host and server load" {class: inspect}
+database: "Inspect blocked sessions,\nreplication and storage" {class: inspect}
+
+start -> writes -> database
+start -> both -> network
+start -> connect -> client
