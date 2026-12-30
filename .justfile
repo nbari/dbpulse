@@ -13,6 +13,7 @@ test: clippy fmt-check
   @just test-integration
   @echo "🧪 Running TLS tests..."
   @just test-tls
+  @just test-valkey
   @echo "✅ All tests passed!"
 
 # Run only unit tests
@@ -77,6 +78,42 @@ _release-bump-metadata version:
 # Full local check
 ci: test
   @echo "✅ All CI checks passed!"
+
+# Run Valkey integration tests in disposable containers
+test-valkey:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  scratch=$(mktemp -d)
+  podman_service_pid=
+  cleanup() {
+    if [[ -n "$podman_service_pid" ]]; then
+      kill "$podman_service_pid" 2>/dev/null || true
+      wait "$podman_service_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$scratch"
+  }
+  trap cleanup EXIT
+  if [[ -z "${DOCKER_HOST:-}" ]]; then
+    socket="${XDG_RUNTIME_DIR:-/run}/podman/podman.sock"
+    if [[ ! -S "$socket" ]]; then
+      socket="$scratch/podman.sock"
+      podman system service --time 0 "unix://$socket" > "$scratch/podman.log" 2>&1 &
+      podman_service_pid=$!
+      for _ in {1..50}; do
+        [[ -S "$socket" ]] && break
+        kill -0 "$podman_service_pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      if [[ ! -S "$socket" ]]; then
+        cat "$scratch/podman.log" >&2
+        exit 1
+      fi
+    fi
+    export DOCKER_HOST="unix://$socket"
+  fi
+  export DBPULSE_TEST_CERTS_DIR="$scratch/certs"
+  bash scripts/gen-certs.sh > "$scratch/certs.log" 2>&1 || { cat "$scratch/certs.log" >&2; exit 1; }
+  cargo test --locked --test valkey_test -- --ignored
 
 # Run integration tests (non-TLS)
 test-integration:

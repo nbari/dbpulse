@@ -32,4 +32,4 @@ tests:
               severity: warning
             exp_annotations:
               summary: Fresh connections slowed down on slow
-              description: Compare connect with ping, the client build, TLS probes and backend host in the dbpulse dashboard.
+              description: Compare connect with ping, the client build, TLS probes and server address in the dbpulse dashboard.

@@ -1,3 +1,15 @@
+## Unreleased
+
+### Added
+
+* Monitor Valkey through a single TCP endpoint with a fresh authenticated
+  connection, optional TLS, and a short-lived write and read-back probe.
+
+### Fixed
+
+* Explain what the Server Address panel reports when PostgreSQL serves a
+  floating IP or uses a Unix socket.
+
 ## [0.11.0] - 2026-12-30
 
 ### Added

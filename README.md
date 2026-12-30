@@ -7,8 +7,9 @@
 # dbpulse
 
 **Can a new client connect, write a row and read it back right now?** dbpulse
-checks PostgreSQL, MySQL and MariaDB every 30 seconds by default. Every check
-opens a fresh SQLx connection, verifies a write and tests transaction rollback.
+checks PostgreSQL, MySQL, MariaDB and Valkey every 30 seconds by default. Every
+check opens a fresh connection and verifies a write. SQL checks also test
+transaction rollback.
 
 A server can answer queries while rejecting writes. A driver upgrade can also
 make connections slower while the database looks healthy. dbpulse measures
@@ -21,9 +22,10 @@ each step from the client and exports [Prometheus metrics](#metrics) and
 
 Download a [release binary](https://github.com/nbari/dbpulse/releases/latest)
 for Linux (x86-64 or ARM64) or macOS (Apple Silicon). To build from source,
-run `cargo install dbpulse --locked`. Use a dedicated monitoring
+run `cargo install dbpulse --locked`. For SQL engines, use a dedicated monitoring
 database and a user with [permission to manage the probe table](#database-permissions).
 dbpulse writes to `dbpulse_rw` and periodically drops and recreates it.
+For Valkey, see the [endpoint and ACL setup](#valkey).
 
 Choose one endpoint and replace the example credentials.
 
@@ -75,10 +77,34 @@ PostgreSQL creates the cleanup index only when it is missing. See
 the [query sequence](#query-sequence) for the SQL behind each timing and
 [table cleanup](#table-cleanup) for the hourly DDL check.
 
+### Valkey
+
+Give dbpulse one TCP endpoint, such as a service address or an HAProxy VIP.
+The operator routes that endpoint to the writable server. Use the DNS name
+on the certificate for `sslmode=verify-full`.
+
+```sh
+export DBPULSE_DSN='valkey://monitor:password@tcp(cache.example.com:6379)/0?sslmode=verify-full'
+dbpulse --detailed
+```
+
+Every pulse opens a fresh connection, authenticates if configured and times
+`PING`. It creates a unique `dbpulse:*` key with `SET NX EX 60`, checks the
+exact value with `GET`, then attempts `DEL`. A failed cleanup is timed and
+recorded separately. Keys left behind expire within 60 seconds.
+
+Omit the credentials for an anonymous fixture, such as
+`valkey://tcp(127.0.0.1:6379)/0`. Grant the monitor
+`+ping +set +get +del ~dbpulse:*` after clearing its other
+commands and key patterns. For a database index other than 0, also allow
+`SELECT`. Use a dedicated ACL user. Valkey probes skip SQL tables, transactions
+and size metrics. For TLS, dbpulse reads certificate metadata from the
+connection used for the check.
+
 ## Investigate latency
 
 Compare `connect`, the time to establish a new session, with `ping`, the time
-to run `SELECT 1` on that same session. A change in one timing helps narrow
+to run `SELECT 1` or Valkey `PING` on that same session. A change in one timing helps narrow
 the investigation. Confirm the cause with a controlled comparison.
 
 ![If only connect rises, inspect client versions, DNS, TLS and authentication. If ping rises too, compare network and backend load. For slow writes, inspect locks, replication and storage.](.github/diagrams/latency.svg)
@@ -90,7 +116,7 @@ connection time from **1.75 ms to 3.57 ms** across 18 samples per build.
 These numbers describe one fixture. Compare your deployment with its own baseline.
 
 - Import [dashboard.json](grafana/dashboard.json) and select a job and instance.
-  Compare the client build and backend host around the time of the change.
+  Compare the client build and server address around the time of the change.
 - Check failed attempts and sample counts alongside successful latency.
   An operation that times out drops out of the success histogram.
 - Use `--detailed` to inspect an individual pulse. The [Grafana guide](grafana/README.md)
@@ -240,14 +266,14 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `dbpulse_build_info` | Gauge | Client version, SQLx, Rustls, aws-lc-rs, Tokio and build target from the locked build |
+| `dbpulse_build_info` | Gauge | Client version, SQLx, redis-rs, Rustls, aws-lc-rs, Tokio and build target from the locked build |
 | `dbpulse_pulse` | Gauge | Binary health status (1=healthy, 0=unhealthy) |
 | `dbpulse_runtime` | Histogram | Total health check duration (seconds) |
 | `dbpulse_runtime_last_milliseconds` | Gauge | Duration of the most recent check, in milliseconds |
 | `dbpulse_iterations_total` | Counter | Total checks by status (success/error) |
 | `dbpulse_last_success_timestamp_seconds` | Gauge | Unix timestamp of last successful check |
 | `dbpulse_database_readonly` | Gauge | Read-only mode indicator (1=read-only, 0=read-write) |
-| `dbpulse_database_host_info` | Gauge | Current backend host serving the connection (labels: `database`, `host`) |
+| `dbpulse_database_host_info` | Gauge | Server address or hostname (labels: `database`, `host`). PostgreSQL reports the local address that accepted the connection, or `local` for Unix sockets. A floating IP can stay the same through a failover. |
 | `dbpulse_database_version_info` | Gauge | Server version as a label (labels: `database`, `version`) |
 | `dbpulse_database_uptime_seconds` | Gauge | Server uptime in seconds |
 
@@ -326,7 +352,7 @@ rate(dbpulse_operation_duration_seconds_sum{operation="connect"}[5m]) /
 # TLS certificate expiry (days remaining)
 dbpulse_tls_cert_expiry_days
 
-# Current backend host (use in table/stat panel)
+# Server address or hostname (use in table/stat panel)
 dbpulse_database_host_info
 
 # Certificates expiring within 30 days
@@ -586,12 +612,21 @@ Run individual suites with these commands.
 just unit-test         # Unit tests only
 just test-integration  # Integration tests (non-TLS)
 just test-tls          # TLS integration tests
-just test-failover     # Stop and restart each database
+just test-valkey       # Valkey integration tests
+just test-failover     # PostgreSQL and MariaDB stop/start tests
 ```
 
 See the testing guides for more detail.
 - [TLS_TESTING.md](TLS_TESTING.md) - TLS testing guide
 - [scripts/README.md](scripts/README.md) - Script documentation
+
+### Test Valkey
+
+Run `just test-valkey` with Podman and OpenSSL installed. The recipe uses an
+existing Podman socket or starts a temporary one. Set `DOCKER_HOST` to use
+another local Docker-compatible socket. Testcontainers starts each Valkey
+fixture on its own port and removes the container after the test. The recipe
+generates its TLS files in a temporary directory.
 
 ### Edit the diagrams
 

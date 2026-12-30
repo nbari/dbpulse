@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(crate) fn operations(database: &str) -> impl Iterator<Item = &'static str> {
-    [
+    const SQL: &[&str] = &[
         "connect",
         "create_database",
         "ping",
@@ -30,9 +30,13 @@ pub(crate) fn operations(database: &str) -> impl Iterator<Item = &'static str> {
         "tls_info",
         "tls_probe",
         "close",
-    ]
-    .into_iter()
-    .chain((database == "postgres").then_some("create_index"))
+    ];
+    const VALKEY: &[&str] = &["connect", "ping", "set", "get", "cleanup"];
+    let operations = if database == "valkey" { VALKEY } else { SQL };
+    operations
+        .iter()
+        .copied()
+        .chain((database == "postgres").then_some("create_index"))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -90,6 +94,13 @@ pub(crate) fn sql_error_type(error: &anyhow::Error) -> Option<&'static str> {
         sqlx::Error::PoolTimedOut => Some("timeout"),
         _ => None,
     }
+}
+
+pub(crate) fn driver_error_type(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<crate::queries::valkey::CommandError>()
+        .map(|error| error.kind)
+        .or_else(|| sql_error_type(error))
 }
 
 struct Attempt {
@@ -152,7 +163,7 @@ pub(crate) async fn measure<T, E: Into<anyhow::Error>>(
     attempt.status = Some(match &result {
         Ok(_) => "success",
         Err(error)
-            if sql_error_type(error) == Some("timeout")
+            if driver_error_type(error) == Some("timeout")
                 || error.is::<tokio::time::error::Elapsed>() =>
         {
             "timeout"

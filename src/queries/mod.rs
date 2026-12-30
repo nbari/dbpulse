@@ -1,5 +1,6 @@
 pub mod mysql;
 pub mod postgres;
+pub(crate) mod valkey;
 
 use crate::{metrics::REPLICATION_LAG, tls::TlsMetadata};
 use anyhow::{Result, anyhow};

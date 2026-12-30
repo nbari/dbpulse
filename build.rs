@@ -9,7 +9,7 @@ fn main() {
     // Cargo emits one name/version pair per package. Avoid claiming a version
     // when embedding as a library without the binary's lockfile.
     let lock = fs::read_to_string("Cargo.lock").unwrap_or_default();
-    for name in ["sqlx", "rustls", "tokio", "aws-lc-rs"] {
+    for name in ["sqlx", "redis", "rustls", "tokio", "aws-lc-rs"] {
         let key = format!("name = \"{name}\"");
         let mut versions = lock
             .lines()

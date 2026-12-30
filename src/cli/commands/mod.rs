@@ -6,7 +6,8 @@ use clap::{
 fn dsn_arg() -> Arg {
     Arg::new("dsn")
         .env("DBPULSE_DSN")
-        .help("<mysql|postgres>://<username>:<password>@tcp(<host>:<port>)/<database>?sslmode=<mode>")
+        .hide_env_values(true)
+        .help("<mysql|postgres|valkey>://<username>:<password>@tcp(<host>:<port>)/<database>?sslmode=<mode>")
         .long("dsn")
         .long_help(
             "Database connection string with optional TLS parameters:\n\n\
@@ -18,7 +19,8 @@ fn dsn_arg() -> Arg {
             - sslkey: Path to client private key file\n\n\
             Examples:\n\
             postgres://user:pass@tcp(localhost:5432)/db?sslmode=require\n\
-            mysql://root:secret@tcp(db.example.com:3306)/prod?sslmode=verify-full&sslca=/etc/ssl/ca.crt"
+            mysql://root:secret@tcp(db.example.com:3306)/prod?sslmode=verify-full&sslca=/etc/ssl/ca.crt\n\
+            valkey://monitor:secret@tcp(cache.example.com:6379)/0?sslmode=verify-full"
         )
         .short('d')
         .required(true)

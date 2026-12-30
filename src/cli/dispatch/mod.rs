@@ -5,7 +5,10 @@ use crate::{
 use anyhow::{Context, Result};
 use clap::ArgMatches;
 use dsn::DSN;
-use std::{net::IpAddr, path::PathBuf};
+use std::{
+    net::{IpAddr, Ipv6Addr},
+    path::PathBuf,
+};
 
 /// Look up a DSN query parameter by alias, case-insensitively.
 ///
@@ -69,6 +72,44 @@ pub(crate) fn monitor_options(matches: &ArgMatches) -> crate::pulse::MonitorOpti
     }
 }
 
+fn parse_dsn(input: &str) -> Result<DSN> {
+    let Some(valkey) = input.strip_prefix("valkey://") else {
+        return dsn::parse(input).context("Failed to parse DSN");
+    };
+    // The dsn crate expects @ before the transport and splits host and
+    // port at the first colon. Handle anonymous TCP and IPv6 for Valkey.
+    let (credentials, target) = if valkey.starts_with("tcp(")
+        && valkey
+            .split_once(')')
+            .is_some_and(|(host, _)| !host.contains('@'))
+    {
+        ("", valkey)
+    } else if let Some(parts) = valkey.split_once('@') {
+        parts
+    } else {
+        return dsn::parse(input).context("Failed to parse DSN");
+    };
+    if let Some((host, suffix)) = target.strip_prefix("tcp([").and_then(|s| s.split_once(']')) {
+        let ip = host
+            .parse::<Ipv6Addr>()
+            .context("Invalid Valkey IPv6 address")?;
+        anyhow::ensure!(
+            suffix.starts_with([':', ')']),
+            "Invalid Valkey IPv6 endpoint"
+        );
+        let mut dsn = dsn::parse(&format!("valkey://{credentials}@tcp(localhost{suffix}"))
+            .context("Failed to parse DSN")?;
+        dsn.host = Some(ip.to_string());
+        dsn.address = match dsn.port {
+            Some(port) => format!("[{ip}]:{port}"),
+            None => format!("[{ip}]"),
+        };
+        Ok(dsn)
+    } else {
+        dsn::parse(&format!("valkey://{credentials}@{target}")).context("Failed to parse DSN")
+    }
+}
+
 /// Convert `ArgMatches` into typed Action enum with validation
 ///
 /// # Errors
@@ -79,7 +120,7 @@ pub fn dispatch(matches: &ArgMatches) -> Result<Action> {
     let dsn_str = matches
         .get_one::<String>("dsn")
         .context("DSN is required")?;
-    let dsn = dsn::parse(dsn_str).context("Failed to parse DSN")?;
+    let dsn = parse_dsn(dsn_str)?;
 
     // Extract interval with default
     let interval = matches.get_one::<u16>("interval").copied().unwrap_or(30);
@@ -118,6 +159,38 @@ mod tests {
 
     use super::*;
     use crate::cli::commands;
+
+    #[test]
+    fn valkey_dsn_without_credentials() {
+        let matches = commands::new()
+            .try_get_matches_from([
+                "dbpulse",
+                "--dsn",
+                "valkey://tcp(cache.example.com:6380)/0?sslmode=verify-full",
+            ])
+            .unwrap();
+        let Action::Monitor { dsn, tls, .. } = dispatch(&matches).unwrap();
+        assert_eq!(dsn.driver, "valkey");
+        assert_eq!(dsn.host.as_deref(), Some("cache.example.com"));
+        assert_eq!(dsn.port, Some(6380));
+        assert!(dsn.username.is_none() && dsn.password.is_none());
+        assert_eq!(tls.mode, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn valkey_dsn_with_ipv6() {
+        let dsn =
+            parse_dsn("valkey://probe:s%40cret@tcp([::1]:6380)/0?sslmode=verify-full").unwrap();
+        assert_eq!(dsn.host.as_deref(), Some("::1"));
+        assert_eq!(dsn.port, Some(6380));
+        assert_eq!(dsn.address, "[::1]:6380");
+        assert_eq!(dsn.password.as_deref(), Some("s@cret"));
+        assert_eq!(extract_tls_config(&dsn).unwrap().mode, TlsMode::VerifyFull);
+        let anonymous = parse_dsn("valkey://tcp([::1])/0").unwrap();
+        assert_eq!(anonymous.host.as_deref(), Some("::1"));
+        assert_eq!(anonymous.port, None);
+        assert!(parse_dsn("valkey://tcp([bad]:6380)/0").is_err());
+    }
 
     #[test]
     fn test_dispatch_valid_mysql() {

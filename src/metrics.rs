@@ -47,6 +47,7 @@ static BUILD_INFO: LazyLock<IntGauge> = LazyLock::new(|| {
         opts!("dbpulse_build_info", "Client build and dependency versions")
             .const_label("version", env!("CARGO_PKG_VERSION"))
             .const_label("sqlx_version", env!("DBPULSE_SQLX_VERSION"))
+            .const_label("redis_version", env!("DBPULSE_REDIS_VERSION"))
             .const_label("rustls_version", env!("DBPULSE_RUSTLS_VERSION"))
             .const_label("aws_lc_rs_version", env!("DBPULSE_AWS_LC_RS_VERSION"))
             .const_label("tokio_version", env!("DBPULSE_TOKIO_VERSION"))
@@ -182,7 +183,7 @@ pub static DATABASE_HOST_INFO: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     register_int_gauge_vec_with_registry!(
         opts!(
             "dbpulse_database_host_info",
-            "Database host currently serving the connection (value is always 1)"
+            "Server address or hostname (value is always 1)"
         ),
         &["database", "host"],
         &REGISTRY
@@ -496,18 +497,20 @@ pub fn init(database: Option<&str>) {
     for error_type in ERROR_TYPES {
         DB_ERRORS.with_label_values(&[database, error_type]);
     }
-    TABLE_RECREATED.with_label_values(&[database]);
-    RW_ROW_CONTENTION.with_label_values(&[database]);
     for operation in crate::timing::operations(database) {
         for status in ["success", "error", "timeout"] {
             OPERATION_ATTEMPTS.with_label_values(&[database, operation, status]);
         }
     }
-    for operation in TABLE_MAINTENANCE_OPERATIONS {
-        if operation == "create_index" && database != "postgres" {
-            continue;
+    if database != "valkey" {
+        TABLE_RECREATED.with_label_values(&[database]);
+        RW_ROW_CONTENTION.with_label_values(&[database]);
+        for operation in TABLE_MAINTENANCE_OPERATIONS {
+            if operation == "create_index" && database != "postgres" {
+                continue;
+            }
+            TABLE_MAINTENANCE_ERRORS.with_label_values(&[database, operation]);
         }
-        TABLE_MAINTENANCE_ERRORS.with_label_values(&[database, operation]);
     }
     DB_READONLY.with_label_values(&[database]).set(0);
     LAST_SUCCESS.with_label_values(&[database]).set(0);

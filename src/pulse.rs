@@ -5,7 +5,7 @@ use crate::{
         ITERATIONS_TOTAL, LAST_RUNTIME_MS, LAST_SUCCESS, PANICS_RECOVERED, PULSE, RUNTIME,
         TLS_CERT_EXPIRY_DAYS, TLS_CONNECTION_ERRORS, TLS_INFO, encode_metrics,
     },
-    queries::{HealthCheckResult, mysql, postgres},
+    queries::{HealthCheckResult, mysql, postgres, valkey},
     timing::{self, CHECK, Check, Sample},
     tls::{TlsConfig, cache::CertCache},
 };
@@ -124,10 +124,13 @@ pub(crate) async fn start_with_options(
     // that is set up.
     let Some(database) = metric_database(dsn.driver.as_str()) else {
         anyhow::bail!(
-            "unsupported database driver `{}` (expected `postgres` or `mysql`)",
+            "unsupported database driver `{}` (expected `postgres`, `mysql`, or `valkey`)",
             dsn.driver
         );
     };
+    if database == "valkey" {
+        valkey::validate(&dsn, &tls)?;
+    }
 
     // Register every metric before serving. Metrics are LazyLock, so an
     // untouched one is *absent* from /metrics rather than zero, and an alert
@@ -258,11 +261,14 @@ fn update_database_version_metric(
         let _ = DATABASE_VERSION_INFO.remove_label_values(&[database, previous_version]);
     }
 
-    DATABASE_VERSION_INFO
-        .with_label_values(&[database, version])
-        .set(1);
-
-    *last_version = Some(version.to_string());
+    if version.is_empty() {
+        *last_version = None;
+    } else {
+        DATABASE_VERSION_INFO
+            .with_label_values(&[database, version])
+            .set(1);
+        *last_version = Some(version.to_string());
+    }
 }
 
 #[inline]
@@ -329,6 +335,7 @@ fn metric_database(driver: &str) -> Option<&'static str> {
     match driver {
         "postgres" | "postgresql" => Some("postgres"),
         "mysql" => Some("mysql"),
+        "valkey" => Some("valkey"),
         _ => None,
     }
 }
@@ -344,6 +351,7 @@ async fn run_health_check(
     match database {
         "postgres" => postgres::test_rw(dsn, now, range, tls, cert_cache).await,
         "mysql" => mysql::test_rw(dsn, now, range, tls, cert_cache).await,
+        "valkey" => valkey::test_rw(dsn, tls).await,
         _ => unreachable!("unsupported database label"),
     }
 }
@@ -487,7 +495,7 @@ fn record_success(
 }
 
 fn classify_error_type(database: &str, error: &anyhow::Error) -> &'static str {
-    if let Some(kind) = timing::sql_error_type(error) {
+    if let Some(kind) = timing::driver_error_type(error) {
         return kind;
     }
     let error_str = format!("{error:#}");

@@ -23,17 +23,25 @@ The dashboard provides comprehensive monitoring of database health, performance,
 
 ---
 
+The **SQL Details** row contains server metadata, replication lag and table
+metrics. For Valkey, use the main health and latency panels and look for
+`connect`, `ping`, `set`, `get` and `cleanup` in the operation panels.
+
 ## Investigate a latency change
 
-1. Compare **Fresh Connection vs SELECT 1**. Every pulse uses a new SQLx
-   connection followed by one simple query. If only `connect` increases,
+1. Compare **Fresh Connection vs Ping**. Every pulse opens a new
+   connection and times `SELECT 1` on SQL or `PING` on Valkey. If only `connect` increases,
    check authentication, DNS, TLS and driver changes. If both rise, also
    check network latency, database load and blocked sessions.
-2. Check **Client Build** and **Database Host**. The orange annotation marks
+2. Check **Client Build**. For SQL endpoints, expand **SQL Details** and check
+   **Server Address**. The orange annotation marks
    a build series absent one minute earlier. It can also appear after a scrape
    gap. `dbpulse_build_info` includes `version`, `sqlx_version`, `tokio_version`,
-   `rustls_version`, `aws_lc_rs_version` and `target`. An unavailable or ambiguous dependency
-   version appears as `unknown`.
+   `redis_version`, `rustls_version`, `aws_lc_rs_version` and `target`. An unavailable or ambiguous dependency
+   version appears as `unknown`. PostgreSQL sets the `host` label to the local
+   address that accepted the connection, or `local` for Unix sockets. A floating
+   IP can follow a new server while this label stays the same. MySQL and MariaDB
+   report the hostname from `@@hostname`.
 3. Compare **Latency Ratio** and **Added Latency**. Both compare a 15-minute
    mean to the preceding 24 hours, excluding the recent 15 minutes. A new
    deployment needs historical scrapes before a comparison appears.
@@ -80,6 +88,12 @@ the local TLS fixtures running on the standard ports, use
 It writes to the fixture databases, discards two warm-ups per run, alternates
 the order across rounds and reports median fresh connection times with TLS
 disabled and required. A timing change is informational.
+
+For Valkey, use two binaries that both support the Valkey probe. Set
+`DBPULSE_VALKEY_BENCH_DSN` for plaintext and/or `DBPULSE_VALKEY_BENCH_TLS_DSN`
+for `sslmode=verify-full`, then run
+`python3 scripts/compare-latency.py BASELINE CANDIDATE --valkey`. Both builds
+use the same endpoint and settings. Use a dedicated test endpoint and ACL.
 
 ## Complete Metrics Reference
 

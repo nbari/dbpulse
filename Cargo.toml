@@ -51,6 +51,7 @@ rustls-pemfile = "2"
 x509-parser = "0.18"
 prometheus = { version = "0.14", features = ["process"] }
 rand = "0.10"
+redis = { version = "1.8.6", default-features = false, features = ["tokio-comp"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "0.9", features = ["mysql", "postgres", "runtime-tokio", "uuid", "tls-rustls-aws-lc-rs"] }
@@ -59,6 +60,9 @@ tokio = { version ="1", features = ["full"]}
 tokio-rustls = "0.26"
 uuid = { version = "1.30", features = ["v4"] }
 webpki-roots = "1.0"
+
+[dev-dependencies]
+testcontainers = { version = "0.29.2", default-features = false }
 
 [package.metadata.generate-rpm]
 assets = [

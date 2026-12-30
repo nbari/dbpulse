@@ -355,7 +355,7 @@ async fn probe_root_store(tls: &TlsConfig) -> Result<RootCertStore> {
     Ok(store)
 }
 
-async fn build_tls_connector(tls: &TlsConfig) -> Result<TlsConnector> {
+pub(crate) async fn build_tls_connector(tls: &TlsConfig) -> Result<TlsConnector> {
     // Under verify-ca / verify-full the operator has asked for an authenticated
     // server, and the certificate metadata this probe feeds into
     // dbpulse_tls_cert_expiry_days must be trustworthy: an unverified handshake
@@ -421,7 +421,7 @@ async fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         .ok_or_else(|| anyhow!("no private key found in {}", path.display()))
 }
 
-fn server_name_from_host(host: &str) -> Result<ServerName<'static>> {
+pub(crate) fn server_name_from_host(host: &str) -> Result<ServerName<'static>> {
     host.parse::<IpAddr>().map_or_else(
         |_| {
             ServerName::try_from(host.to_string())
@@ -453,7 +453,9 @@ fn extract_cert_metadata(cert_der: &[u8]) -> Result<TlsMetadata> {
     })
 }
 
-fn extract_expiry_from_tls_stream(stream: &TlsStream<TcpStream>) -> Result<Option<TlsMetadata>> {
+pub(crate) fn extract_expiry_from_tls_stream(
+    stream: &TlsStream<TcpStream>,
+) -> Result<Option<TlsMetadata>> {
     let (_, connection) = stream.get_ref();
     let certs = connection.peer_certificates();
     let Some(certs) = certs else {

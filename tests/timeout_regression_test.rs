@@ -87,11 +87,12 @@ impl Drop for Dbpulse {
     }
 }
 
-fn spawn_dbpulse(db_port: u16, metrics_port: u16, interval: &str) -> Dbpulse {
+fn spawn_dbpulse(database: &str, db_port: u16, metrics_port: u16, interval: &str) -> Dbpulse {
+    let db = if database == "valkey" { "0" } else { "testdb" };
     let child = Command::new(env!("CARGO_BIN_EXE_dbpulse"))
         .args([
             "--dsn",
-            &format!("mysql://user:pass@tcp(127.0.0.1:{db_port})/testdb"),
+            &format!("{database}://user:pass@tcp(127.0.0.1:{db_port})/{db}"),
             "--interval",
             interval,
             "--port",
@@ -118,7 +119,7 @@ fn spawn_dbpulse(db_port: u16, metrics_port: u16, interval: &str) -> Dbpulse {
 fn metrics_are_registered_before_the_first_check_completes() {
     let db = BlackHoleServer::start();
     let metrics_port = free_port();
-    let _dbpulse = spawn_dbpulse(db.port, metrics_port, "30");
+    let _dbpulse = spawn_dbpulse("mysql", db.port, metrics_port, "30");
 
     // The check against a black hole cannot complete, so anything visible here
     // is there because startup registered it.
@@ -135,6 +136,7 @@ fn metrics_are_registered_before_the_first_check_completes() {
     for label in [
         "tokio_version",
         "sqlx_version",
+        "redis_version",
         "rustls_version",
         "aws_lc_rs_version",
         "target",
@@ -176,11 +178,20 @@ fn metrics_are_registered_before_the_first_check_completes() {
 /// no error metric, no output, indefinitely.
 #[test]
 fn wedged_database_times_out_and_is_recorded_as_an_error() {
+    assert_connect_timeout("mysql");
+}
+
+#[test]
+fn valkey_stalled_authentication_times_out() {
+    assert_connect_timeout("valkey");
+}
+
+fn assert_connect_timeout(database: &str) {
     let db = BlackHoleServer::start();
     let metrics_port = free_port();
     // interval 1 => the check deadline floors at 5s (never below the server-side
     // statement timeout), so one full iteration must land well inside 30s.
-    let mut dbpulse = spawn_dbpulse(db.port, metrics_port, "1");
+    let mut dbpulse = spawn_dbpulse(database, db.port, metrics_port, "1");
     let stdout = dbpulse.0.stdout.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -199,7 +210,9 @@ fn wedged_database_times_out_and_is_recorded_as_an_error() {
     let mut last = String::new();
     while start.elapsed() < deadline {
         last = scrape(metrics_port).unwrap_or_default();
-        if last.contains(r#"dbpulse_iterations_total{database="mysql",status="error"} 1"#) {
+        if last.contains(&format!(
+            r#"dbpulse_iterations_total{{database="{database}",status="error"}} 1"#
+        )) {
             let elapsed = start.elapsed();
             let pulse = rx
                 .recv_timeout(Duration::from_secs(3))
@@ -209,11 +222,13 @@ fn wedged_database_times_out_and_is_recorded_as_an_error() {
             assert_eq!(connect.get("status").unwrap(), "timeout");
             assert!(connect.get("duration_ms").unwrap().as_f64().unwrap() >= 4900.0);
             assert!(
-                last.contains(r#"dbpulse_errors_total{database="mysql",error_type="timeout"} 1"#),
+                last.contains(&format!(
+                    r#"dbpulse_errors_total{{database="{database}",error_type="timeout"}} 1"#
+                )),
                 "the failure should be classified as a timeout, got:\n{last}"
             );
-            assert!(last.contains(r#"dbpulse_operation_attempts_total{database="mysql",operation="connect",status="timeout"} 1"#));
-            assert!(last.contains(r#"dbpulse_operation_failure_duration_seconds_count{database="mysql",operation="connect",status="timeout"} 1"#));
+            assert!(last.contains(&format!(r#"dbpulse_operation_attempts_total{{database="{database}",operation="connect",status="timeout"}} 1"#)));
+            assert!(last.contains(&format!(r#"dbpulse_operation_failure_duration_seconds_count{{database="{database}",operation="connect",status="timeout"}} 1"#)));
             assert!(
                 last.contains("dbpulse_pulse 0"),
                 "pulse should be 0 after a failed check, got:\n{last}"

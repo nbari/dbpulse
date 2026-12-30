@@ -4,10 +4,11 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CERTS_DIR="${SCRIPT_DIR}/../.certs"
+CERTS_DIR="${DBPULSE_TEST_CERTS_DIR:-${SCRIPT_DIR}/../.certs}"
 
 # Create certificates directory
 mkdir -p "${CERTS_DIR}"/{postgres,mariadb}
+CERTS_DIR="$(cd "$CERTS_DIR" && pwd)"
 
 echo "Generating certificates for database integration tests..."
 
@@ -75,7 +76,7 @@ chmod 600 client.key
 chmod 644 client.crt
 
 # Clean up CSRs
-rm -f *.csr *.srl
+rm -f -- *.csr *.srl
 
 echo "✓ PostgreSQL certificates generated"
 
@@ -104,8 +105,8 @@ openssl x509 -req -days 3650 \
     -extfile <(printf "subjectAltName=DNS:localhost,DNS:mariadb,IP:127.0.0.1")
 
 # Set proper permissions
-chmod 644 *.crt
-chmod 600 *.key
+chmod 644 -- *.crt
+chmod 600 -- *.key
 
 # Server certificate whose SAN deliberately does NOT cover the address the
 # tests connect to. Signed by the same CA, so the chain is valid and only the
@@ -143,7 +144,7 @@ chmod 644 client.crt
 chmod 600 client.key
 
 # Clean up CSRs
-rm -f *.csr *.srl
+rm -f -- *.csr *.srl
 
 echo "✓ MariaDB certificates generated"
 
