@@ -195,12 +195,16 @@ grep -q "^run watch 5 " "$GH_STATE/calls"
 release over "$(run "$(entry 4 SHA completed '"failure"'), $(entry 6 SHA completed '"success"'), $(entry 8 SHA queued null)")" 0 0 0 failure
 expect "a run that already succeeded only moves main" 0 0 0 moved
 
-release other "$(run "$(entry 4 SHA completed '"cancelled"'), $(entry 6 $other completed '"success"'), $(entry 8 SHA completed '"success"' sandbox), $(entry 9 SHA queued null sandbox)")" 0 0 0 success
-expect "a failure, another commit and another branch do not stand in for this release" 0 1 1 moved
+release other "$(run "$(entry 4 SHA completed '"skipped"'), $(entry 6 $other completed '"success"'), $(entry 8 SHA completed '"success"' sandbox), $(entry 9 SHA queued null sandbox)")" 0 0 0 success
+expect "a skipped run, another commit and another branch do not stand in for this release" 0 1 1 moved
 
 release retry "$(run "$(entry 6 SHA completed '"failure"'), $(entry 4 SHA completed '"failure"')")" \
     0 0 0 success success "" "" "" 2
 expect "an untagged failure retries the original run and waits for its new attempt" 0 0 3 moved
+[[ "$(cat "$GH_STATE/reruns")" == "run rerun 4 --repo github.com/example/fixture --failed" ]]
+
+release cancelled "$(run "$(entry 4 SHA completed '"cancelled"')")" 0 0 0 success
+expect "an interrupted release resumes the same run" 0 0 1 moved
 [[ "$(cat "$GH_STATE/reruns")" == "run rerun 4 --repo github.com/example/fixture --failed" ]]
 
 release retry_fails "$(run "$(entry 4 SHA completed '"failure"')")" 0 0 0 failure

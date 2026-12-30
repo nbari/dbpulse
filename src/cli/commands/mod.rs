@@ -113,7 +113,7 @@ pub fn new() -> Command {
                 .value_name("SECONDS")
                 .default_value("0")
                 .value_parser(clap::value_parser!(u16))
-                .help("Randomize the first check by up to this many seconds"),
+                .help("Random delay before the first check in seconds, capped at one interval"),
         )
         .arg(
             Arg::new("size-interval")
