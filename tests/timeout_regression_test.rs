@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, Command, Stdio},
     thread,
@@ -99,7 +99,8 @@ fn spawn_dbpulse(db_port: u16, metrics_port: u16, interval: &str) -> Dbpulse {
             "--listen",
             "127.0.0.1",
         ])
-        .stdout(Stdio::null())
+        .arg("--detailed")
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("failed to spawn dbpulse");
@@ -122,6 +123,24 @@ fn metrics_are_registered_before_the_first_check_completes() {
     // The check against a black hole cannot complete, so anything visible here
     // is there because startup registered it.
     let body = wait_for_metrics(metrics_port, Duration::from_secs(20));
+    assert!(
+        body.lines()
+            .any(|line| line.eq_ignore_ascii_case("content-type: text/plain; version=0.0.4"))
+    );
+    let info = body
+        .lines()
+        .find(|line| line.starts_with("dbpulse_build_info{"))
+        .unwrap();
+    assert!(info.contains(&format!("version=\"{}\"", env!("CARGO_PKG_VERSION"))));
+    for label in [
+        "tokio_version",
+        "sqlx_version",
+        "rustls_version",
+        "aws_lc_rs_version",
+        "target",
+    ] {
+        assert!(info.contains(&format!("{label}=\"")), "{info}");
+    }
 
     // Whole sample lines, not bare metric names: a `# HELP dbpulse_errors_total`
     // header is emitted as soon as the collector is registered, so
@@ -161,7 +180,17 @@ fn wedged_database_times_out_and_is_recorded_as_an_error() {
     let metrics_port = free_port();
     // interval 1 => the check deadline floors at 5s (never below the server-side
     // statement timeout), so one full iteration must land well inside 30s.
-    let _dbpulse = spawn_dbpulse(db.port, metrics_port, "1");
+    let mut dbpulse = spawn_dbpulse(db.port, metrics_port, "1");
+    let stdout = dbpulse.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(pulse) = serde_json::from_str::<serde_json::Value>(&line) {
+                let _ = tx.send(pulse);
+                break;
+            }
+        }
+    });
 
     wait_for_metrics(metrics_port, Duration::from_secs(20));
 
@@ -172,10 +201,19 @@ fn wedged_database_times_out_and_is_recorded_as_an_error() {
         last = scrape(metrics_port).unwrap_or_default();
         if last.contains(r#"dbpulse_iterations_total{database="mysql",status="error"} 1"#) {
             let elapsed = start.elapsed();
+            let pulse = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("missing detailed JSON pulse");
+            let connect = pulse.pointer("/operations/0").unwrap();
+            assert_eq!(connect.get("operation").unwrap(), "connect");
+            assert_eq!(connect.get("status").unwrap(), "timeout");
+            assert!(connect.get("duration_ms").unwrap().as_f64().unwrap() >= 4900.0);
             assert!(
-                last.contains(r#"dbpulse_errors_total{database="mysql",error_type="timeout"}"#),
+                last.contains(r#"dbpulse_errors_total{database="mysql",error_type="timeout"} 1"#),
                 "the failure should be classified as a timeout, got:\n{last}"
             );
+            assert!(last.contains(r#"dbpulse_operation_attempts_total{database="mysql",operation="connect",status="timeout"} 1"#));
+            assert!(last.contains(r#"dbpulse_operation_failure_duration_seconds_count{database="mysql",operation="connect",status="timeout"} 1"#));
             assert!(
                 last.contains("dbpulse_pulse 0"),
                 "pulse should be 0 after a failed check, got:\n{last}"

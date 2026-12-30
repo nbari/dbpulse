@@ -27,7 +27,9 @@ pub async fn start() -> Result<()> {
     let action = dispatch::dispatch(&matches)?;
 
     // 5. Execute: Run the action's business logic
-    action.execute().await?;
+    action
+        .execute_with_options(dispatch::monitor_options(&matches))
+        .await?;
 
     Ok(())
 }

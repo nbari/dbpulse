@@ -66,7 +66,10 @@ dbpulse [OPTIONS] --dsn <DSN>
 | `-i, --interval <SECONDS>` | `DBPULSE_INTERVAL` | `30` | Seconds between health checks (minimum `1`) |
 | `-p, --port <PORT>` | `DBPULSE_PORT` | `9300` | HTTP port for `/metrics` endpoint |
 | `-l, --listen <IP>` | `DBPULSE_LISTEN` | `[::]` | IP address to bind to (supports IPv4 and IPv6) |
-| `-r, --range <RANGE>` | `DBPULSE_RANGE` | `100` | Upper limit for random ID generation, minimum `1` (separates row IDs in multi-instance setups) |
+| `-r, --range <RANGE>` | `DBPULSE_RANGE` | `100` | Upper limit for random ID generation, minimum `1` |
+| `--detailed` | `DBPULSE_DETAILED` | `false` | Include per-operation outcomes and elapsed milliseconds in JSON |
+| `--jitter <SECONDS>` | `DBPULSE_JITTER` | `0` | Random delay up to this limit before the first check |
+| `--size-interval <SECONDS>` | `DBPULSE_SIZE_INTERVAL` | `300` | Minimum time between table and database size queries, `0` for every check |
 | N/A | `DBPULSE_TLS_CERT_CACHE_TTL` | `3600` | TLS certificate cache TTL in seconds (0 to disable caching) |
 
 ### DSN Format
@@ -212,7 +215,7 @@ sequenceDiagram
     participant DB as Database
 
     Note over L,DB: one check, one deadline
-    L->>DB: connect, session timeouts
+    L->>DB: connect, SELECT 1, session timeouts
     L->>DB: version, uptime, replication lag
     alt read-only or in recovery
         DB-->>L: pulse 0, no write attempted
@@ -226,10 +229,16 @@ sequenceDiagram
     Note over L,DB: metrics, JSON line, then sleep
 ```
 
-Every step runs on every check except the `DROP TABLE` and the certificate
-probe, which is why each one is a single cheap statement.
+Each check opens a fresh SQLx connection. Compare `connect` with `ping`, a
+single `SELECT 1` on that session. A jump in connection time while ping stays
+flat can point to authentication, TLS, DNS or a client library change. Check
+the backend and the client build in the [Grafana dashboard](grafana/README.md)
+before attributing the change to one component.
 
-Those two are rare on purpose. The probe runs once per cache TTL, one hour by
+Table and database sizes refresh every five minutes by default and on a backend
+change or recovery. Row estimates still refresh each writable check. PostgreSQL
+checks for the cleanup index with the server metadata and creates it only when
+missing. The certificate probe runs once per cache TTL, one hour by
 default. The `DROP TABLE` needs both the first minute of an hour *and* a
 `5`-in-`range` draw, so at the defaults it fires roughly once every ten hours,
 and with `--range 1000` about once every four days.
@@ -315,6 +324,13 @@ reports them. When the server is not accepting writes, two more fields appear:
 
 Both are omitted while the database is writable.
 
+With `--detailed`, the same JSON record includes an `operations` array. Each
+entry looks like `{"operation":"connect","status":"success","duration_ms":5.42}`.
+Retries produce separate entries. The transaction test includes its begin and
+rollback timings, so adding the durations can exceed the overall runtime.
+Use `--jitter 10` to spread simultaneous monitor starts across up to ten seconds.
+The metrics server starts immediately. The pulse stays at zero until success.
+
 ## What It Monitors
 
 ### Health Check Operations (The Pulse Check 🩺)
@@ -365,6 +381,7 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 
 | Metric | Type | Description |
 |--------|------|-------------|
+| `dbpulse_build_info` | Gauge | Client version, SQLx, Rustls, aws-lc-rs, Tokio and build target from the locked build |
 | `dbpulse_pulse` | Gauge | Binary health status (1=healthy, 0=unhealthy) |
 | `dbpulse_runtime` | Histogram | Total health check duration (seconds) |
 | `dbpulse_runtime_last_milliseconds` | Gauge | Duration of the most recent check, in milliseconds |
@@ -379,8 +396,10 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `dbpulse_operation_duration_seconds` | Histogram | Duration by operation (connect, insert, select, etc.) |
-| `dbpulse_connection_duration_seconds` | Histogram | How long connections are held open |
+| `dbpulse_operation_duration_seconds` | Histogram | Successful attempts by database and operation |
+| `dbpulse_operation_attempts_total` | Counter | Attempts by database, operation and status (`success`, `error`, `timeout`) |
+| `dbpulse_operation_failure_duration_seconds` | Histogram | Elapsed time until error or timeout, including cancellation at the check deadline |
+| `dbpulse_connection_duration_seconds` | Histogram | Time between successful connection and close |
 
 ### Database Operations
 
@@ -404,7 +423,7 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 |--------|------|-------------|
 | `dbpulse_errors_total` | Counter | Total errors by type (authentication, timeout, connection, transaction, query) |
 | `dbpulse_table_recreated_total` | Counter | Times the monitoring table vanished mid-check and was recreated |
-| `dbpulse_table_maintenance_errors_total` | Counter | Failures of the periodic table maintenance (labels: `database`, `operation`) |
+| `dbpulse_table_maintenance_errors_total` | Counter | Failed cleanup, index creation, hourly count or drop by database and operation |
 | `dbpulse_rw_row_contention_total` | Counter | Times the read/write row was overwritten by another writer |
 | `dbpulse_panics_recovered_total` | Counter | Total panics recovered from |
 
@@ -412,13 +431,14 @@ dbpulse exposes comprehensive Prometheus-compatible metrics on the `/metrics` en
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `dbpulse_tls_handshake_duration_seconds` | Histogram | TLS handshake duration |
+| `dbpulse_tls_probe_tcp_connect_duration_seconds` | Histogram | Certificate probe TCP connect time including address resolution |
+| `dbpulse_tls_handshake_duration_seconds` | Histogram | Rustls handshake on a certificate cache miss |
 | `dbpulse_tls_connection_errors_total` | Counter | TLS-specific connection errors |
 | `dbpulse_tls_info` | Gauge | TLS version and cipher suite (labels: `database`, `version`, `cipher`) |
 | `dbpulse_tls_cert_expiry_days` | Gauge | Days until TLS certificate expiration (negative if expired) |
 | `dbpulse_tls_cert_probe_errors_total` | Counter | Failed certificate probes by stage (labels: `database`, `error_type`) |
 
-Every metric is created at startup, so an alert such as `dbpulse_pulse == 0`
+Health counters are initialized at startup, so an alert such as `dbpulse_pulse == 0`
 matches a real series from the very first scrape even if the database was never
 reachable. Most metrics carry a `database` label (`mysql` or `postgres`); the
 process-level ones — `dbpulse_pulse`, `dbpulse_runtime`,
@@ -427,7 +447,7 @@ describe dbpulse itself and are unlabelled.
 
 Labelled metrics only export a line once a label combination exists. The
 combinations needed for alerting (`dbpulse_iterations_total`,
-`dbpulse_errors_total`, `dbpulse_database_readonly`,
+`dbpulse_errors_total`, `dbpulse_database_readonly`, `dbpulse_operation_attempts_total`,
 `dbpulse_last_success_timestamp_seconds`, `dbpulse_runtime_last_milliseconds`,
 `dbpulse_table_recreated_total`, `dbpulse_rw_row_contention_total` and
 `dbpulse_table_maintenance_errors_total`) are pre-created for the monitored
@@ -444,10 +464,10 @@ dbpulse_pulse
 
 # Success rate
 rate(dbpulse_iterations_total{status="success"}[5m]) /
-  rate(dbpulse_iterations_total[5m]) * 100
+  ignoring(status) sum without(status) (rate(dbpulse_iterations_total[5m])) * 100
 
 # P99 latency
-histogram_quantile(0.99, rate(dbpulse_runtime_bucket[5m]))
+histogram_quantile(0.99, rate(dbpulse_runtime_bucket[1h]))
 
 # Error rate by type
 rate(dbpulse_errors_total[5m])
@@ -619,10 +639,10 @@ The table is automatically maintained:
 - **Bounded growth**: writes are upserts over the ID space `0..range`, so the table holds at most `range` rows, and in practice roughly one row per check within the retention window. A default deployment keeps it in the tens of kilobytes
 - **Periodic drop**: at minute 0, with a 5-in-`range` chance per check and a row count below 100k, the table is dropped and recreated on the next check
 
-The periodic drop is a health check in its own right, not just housekeeping: it
-exercises DDL. A Galera cluster that stalls on DDL, or a node under flow
-control, shows up here as a failed or slow check, which is one of the conditions
-dbpulse exists to detect.
+The periodic drop exercises DDL. Index creation, cleanup, count and drop
+failures increment `dbpulse_table_maintenance_errors_total`. These steps are
+best effort. A returned maintenance error leaves the successful read/write
+result intact. Exhausting the overall check deadline still fails the pulse.
 
 Note how infrequent those two conditions make it. At the defaults two checks
 fall inside minute 0 and each has a 5-in-100 chance, so a drop happens roughly

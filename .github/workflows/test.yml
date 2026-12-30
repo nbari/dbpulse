@@ -34,7 +34,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features
+        run: cargo clippy --locked --all-targets --all-features
 
   check:
     name: Check
@@ -44,7 +44,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Check
-        run: cargo check
+        run: cargo check --locked
+
+      - name: Validate dashboard and test latency alerts
+        run: |
+          jq -e '(.panels | length) == ([.panels[].id] | unique | length)' grafana/dashboard.json
+          docker run --rm --entrypoint=/bin/promtool -v "$PWD/grafana:/rules:ro" -w /rules \
+            prom/prometheus:v3.5.0 test rules alerts.test.yml
 
   test:
     name: Test
@@ -65,7 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: test
-        run: cargo test
+        run: cargo test --locked
 
   integration-test:
     name: Integration Tests
@@ -137,14 +143,17 @@ jobs:
           done
 
       - name: Run PostgreSQL integration tests
-        run: cargo test --test postgres_test -- --ignored --nocapture
+        run: cargo test --locked --test postgres_test -- --ignored --nocapture
         env:
           RUST_BACKTRACE: 1
 
       - name: Run MariaDB integration tests
-        run: cargo test --test mariadb_test -- --ignored --nocapture
+        run: cargo test --locked --test mariadb_test -- --ignored --nocapture
         env:
           RUST_BACKTRACE: 1
+
+      - name: Verify metrics on both engines
+        run: cargo test --locked --test metrics_validation_test -- --ignored
 
   failover-transition-test:
     name: Failover Transition Tests
@@ -222,14 +231,14 @@ jobs:
           done
 
       - name: Run PostgreSQL failover transition test
-        run: cargo test --test postgres_test test_postgres_pulse_transition_stop_start
+        run: cargo test --locked --test postgres_test test_postgres_pulse_transition_stop_start
           -- --ignored --nocapture --test-threads=1
         env:
           RUN_FAILOVER_TRANSITION_TESTS: '1'
           RUST_BACKTRACE: 1
 
       - name: Run MariaDB failover transition test
-        run: cargo test --test mariadb_test test_mariadb_pulse_transition_stop_start
+        run: cargo test --locked --test mariadb_test test_mariadb_pulse_transition_stop_start
           -- --ignored --nocapture --test-threads=1
         env:
           RUN_FAILOVER_TRANSITION_TESTS: '1'
@@ -267,81 +276,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client mariadb-client openssl
 
-      - name: Generate TLS certificates
-        run: |
-          ./scripts/gen-certs.sh
-          # Make MariaDB keys readable
-          chmod 644 .certs/mariadb/server.key .certs/mariadb/server-othername.key
-
-      - name: Prepare PostgreSQL with TLS
-        run: |
-          # Create custom PostgreSQL image with certificates
-          cat > Dockerfile.postgres-tls <<EOF
-          FROM postgres:18-alpine
-          COPY .certs/postgres/server.crt /var/lib/postgresql/server.crt
-          COPY .certs/postgres/server.key /var/lib/postgresql/server.key
-          COPY .certs/postgres/server-othername.crt /var/lib/postgresql/server-othername.crt
-          COPY .certs/postgres/server-othername.key /var/lib/postgresql/server-othername.key
-          COPY .certs/postgres/ca.crt /var/lib/postgresql/ca.crt
-          RUN chown postgres:postgres /var/lib/postgresql/server.* /var/lib/postgresql/server-othername.* /var/lib/postgresql/ca.crt && \
-              chmod 600 /var/lib/postgresql/server.key /var/lib/postgresql/server-othername.key && \
-              chmod 644 /var/lib/postgresql/server.crt /var/lib/postgresql/server-othername.crt /var/lib/postgresql/ca.crt
-          EOF
-          docker build -t postgres-tls:test -f Dockerfile.postgres-tls .
-
-      - name: Start PostgreSQL with TLS
-        run: |
-          docker run -d \
-            --name postgres-tls \
-            -e POSTGRES_USER=postgres \
-            -e POSTGRES_PASSWORD=secret \
-            -e POSTGRES_DB=testdb \
-            -p 5432:5432 \
-            postgres-tls:test \
-            -c ssl=on \
-            -c ssl_cert_file=/var/lib/postgresql/server.crt \
-            -c ssl_key_file=/var/lib/postgresql/server.key \
-            -c ssl_ca_file=/var/lib/postgresql/ca.crt \
-            -c ssl_min_protocol_version=TLSv1.2
-
-          # Wait for PostgreSQL
-          for i in {1..30}; do
-            if docker exec postgres-tls pg_isready -U postgres 2>/dev/null; then
-              echo "PostgreSQL is ready!"
-              break
-            fi
-            echo "Waiting for PostgreSQL... ($i/30)"
-            sleep 2
-          done
-
-      - name: Start MariaDB with TLS
-        run: |
-          docker run -d \
-            --name mariadb-tls \
-            -e MARIADB_USER=dbpulse \
-            -e MARIADB_PASSWORD=secret \
-            -e MARIADB_ROOT_PASSWORD=secret \
-            -e MARIADB_DATABASE=testdb \
-            -p 3306:3306 \
-            -v $PWD/.certs/mariadb/server.crt:/etc/mysql/ssl/server.crt:ro \
-            -v $PWD/.certs/mariadb/server.key:/etc/mysql/ssl/server.key:ro \
-            -v $PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro \
-            mariadb:12 \
-            --ssl-cert=/etc/mysql/ssl/server.crt \
-            --ssl-key=/etc/mysql/ssl/server.key \
-            --ssl-ca=/etc/mysql/ssl/ca.crt \
-            --require-secure-transport=OFF \
-            --tls-version=TLSv1.2,TLSv1.3
-
-          # Wait for MariaDB
-          for i in {1..30}; do
-            if docker exec mariadb-tls mariadb -u dbpulse -psecret -D testdb -e "SELECT 1" &>/dev/null; then
-              echo "MariaDB is ready!"
-              break
-            fi
-            echo "Waiting for MariaDB... ($i/30)"
-            sleep 2
-          done
+      - uses: ./.github/actions/start-tls
 
       - name: Verify TLS is enabled (PostgreSQL)
         run: |
@@ -380,9 +315,9 @@ jobs:
             -e MARIADB_ROOT_PASSWORD=secret \
             -e MARIADB_DATABASE=testdb \
             -p 3307:3306 \
-            -v $PWD/.certs/mariadb/server-othername.crt:/etc/mysql/ssl/server.crt:ro \
-            -v $PWD/.certs/mariadb/server-othername.key:/etc/mysql/ssl/server.key:ro \
-            -v $PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro \
+            -v "$PWD/.certs/mariadb/server-othername.crt:/etc/mysql/ssl/server.crt:ro" \
+            -v "$PWD/.certs/mariadb/server-othername.key:/etc/mysql/ssl/server.key:ro" \
+            -v "$PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro" \
             mariadb:12 \
             --ssl-cert=/etc/mysql/ssl/server.crt \
             --ssl-key=/etc/mysql/ssl/server.key \
@@ -409,13 +344,13 @@ jobs:
           done
 
       - name: Run PostgreSQL TLS tests
-        run: cargo test --test postgres_tls_test -- --ignored --nocapture
+        run: cargo test --locked --test postgres_tls_test -- --ignored --nocapture
         env:
           POSTGRES_CA_CERT: ${{ github.workspace }}/.certs/postgres/ca.crt
           RUST_BACKTRACE: 1
 
       - name: Run MariaDB TLS tests
-        run: cargo test --test mariadb_tls_test -- --ignored --nocapture
+        run: cargo test --locked --test mariadb_tls_test -- --ignored --nocapture
         env:
           MARIADB_CA_CERT: ${{ github.workspace }}/.certs/mariadb/ca.crt
           RUST_BACKTRACE: 1

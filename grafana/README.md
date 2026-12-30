@@ -23,11 +23,69 @@ The dashboard provides comprehensive monitoring of database health, performance,
 
 ---
 
+## Investigate a latency change
+
+1. Compare **Fresh Connection vs SELECT 1**. Every pulse uses a new SQLx
+   connection followed by one simple query. If only `connect` increases,
+   check authentication, DNS, TLS and driver changes. If both rise, also
+   check network latency, database load and blocked sessions.
+2. Check **Client Build** and **Database Host**. The orange annotation marks
+   a build series absent one minute earlier. It can also appear after a scrape
+   gap. `dbpulse_build_info` includes `version`, `sqlx_version`, `tokio_version`,
+   `rustls_version`, `aws_lc_rs_version` and `target`. An unavailable or ambiguous dependency
+   version appears as `unknown`.
+3. Compare **Latency Ratio** and **Added Latency**. Both compare a 15-minute
+   mean to the preceding 24 hours, excluding the recent 15 minutes. A new
+   deployment needs historical scrapes before a comparison appears.
+4. Read P99 with **Successful Samples**. A 30-second interval yields roughly
+   120 samples per hour. Rare maintenance operations and certificate probes
+   have fewer observations. Use `--detailed` to trace a single check.
+5. Inspect **Failed Attempts** even with a green pulse. A retry or an optional
+   metadata query can fail while the write succeeds. For example, MariaDB
+   may deny replication status to a user with table-only permissions.
+
+### Optional Prometheus alert
+
+Copy [alerts.yml](alerts.yml) beside your Prometheus configuration and add it
+to the top-level `rule_files` list. Reload Prometheus after validating the rules.
+The dashboard works independently of these rules.
+
+```yaml
+rule_files:
+  - alerts.yml
+```
+
+`DBPulseConnectionLatencyRegression` fires after ten minutes above **both**
+twice the historical mean and 10 ms of additional latency. It requires at
+least 10 recent and 120 historical successful observations per series.
+Adjust the minimum counts for slower schedules. On a low-latency network,
+consider a 1 ms absolute threshold (`0.001` seconds) and a 1.5× ratio after
+checking normal variation. For example, the 0.11.0 local comparison on
+MariaDB 12 measured 1.75 ms and 3.57 ms median TLS connect times when changing
+only Rustls from 0.23.46 to 0.23.49 (18 samples per build, same SQLx 0.9.1
+and AWS-LC provider). This shift is visible in the benchmark but falls below
+the default alert's absolute threshold. The alert uses means, while the
+benchmark reports medians.
+
+Run
+`promtool test rules alerts.test.yml` from this directory to verify the examples.
+
+### Compare releases
+
+The **Connection latency report** workflow runs on lockfile pushes to sandbox,
+develop or main and supports manual dispatch. It builds the latest reachable
+stable tag and the candidate in release mode with the same compiler. With
+the local TLS fixtures running on the standard ports, use
+`python3 scripts/compare-latency.py path/to/previous target/release/dbpulse`.
+It writes to the fixture databases, discards two warm-ups per run, alternates
+the order across rounds and reports median fresh connection times with TLS
+disabled and required. A timing change is informational.
+
 ## Complete Metrics Reference
 
 ### Core Health Metrics
 
-#### `dbpuse_pulse` (Gauge)
+#### `dbpulse_pulse` (Gauge)
 **Description:** Binary health indicator
 - `1` = Database is healthy (read/write operations successful)
 - `0` = Database is unhealthy (errors detected)
@@ -37,16 +95,16 @@ The dashboard provides comprehensive monitoring of database health, performance,
 **Query Examples:**
 ```promql
 # Current health status
-dbpuse_pulse
+dbpulse_pulse
 
 # Uptime percentage over last 24h
-avg_over_time(dbpuse_pulse[24h]) * 100
+avg_over_time(dbpulse_pulse[24h]) * 100
 ```
 
 #### `dbpulse_runtime` (Histogram)
 **Description:** Total duration of complete health check cycle (in seconds)
 
-**Buckets:** Default Prometheus histogram buckets
+**Buckets:** Latency buckets from 100 µs to 30 s plus +Inf
 
 **Query Examples:**
 ```promql
@@ -54,13 +112,13 @@ avg_over_time(dbpuse_pulse[24h]) * 100
 rate(dbpulse_runtime_sum[5m]) / rate(dbpulse_runtime_count[5m])
 
 # P99 latency
-histogram_quantile(0.99, rate(dbpulse_runtime_bucket[5m]))
+histogram_quantile(0.99, rate(dbpulse_runtime_bucket[1h]))
 
 # P95 latency
-histogram_quantile(0.95, rate(dbpulse_runtime_bucket[5m]))
+histogram_quantile(0.95, rate(dbpulse_runtime_bucket[1h]))
 
 # P50 latency (median)
-histogram_quantile(0.50, rate(dbpulse_runtime_bucket[5m]))
+histogram_quantile(0.50, rate(dbpulse_runtime_bucket[1h]))
 ```
 
 #### `dbpulse_database_version_info` (Gauge)
@@ -113,7 +171,7 @@ sum by (error_type) (rate(dbpulse_errors_total[5m]))
 
 # Connection error percentage
 rate(dbpulse_errors_total{error_type="connection"}[5m]) /
-  rate(dbpulse_iterations_total[5m]) * 100
+  ignoring(status) sum without(status) (rate(dbpulse_iterations_total[5m])) * 100
 ```
 
 ---
@@ -123,13 +181,18 @@ rate(dbpulse_errors_total{error_type="connection"}[5m]) /
 #### `dbpulse_operation_duration_seconds` (Histogram)
 **Labels:** `database` (postgres/mysql), `operation`
 
-**Operations:**
-- `connect` - Database connection establishment
-- `create_table` - Table creation/verification
-- `insert` - INSERT or UPSERT operations
-- `select` - SELECT query verification
-- `transaction_test` - Transaction rollback test
-- `cleanup` - Old record deletion
+Successful operations include `connect`, `create_database`, `ping`,
+`session_setup`, `server_info`, `replication`, `blocked_sessions`, `create_table`,
+`create_index` (PostgreSQL), `insert`, `select`, `transaction_test`, `begin`,
+`rollback`, `cleanup`, `table_rows`, `count`, `drop`, `table_size`, `database_size`,
+`tls_info`, `tls_probe` and `close`. The transaction test includes begin and
+rollback. Retries count separately.
+
+`dbpulse_operation_attempts_total` adds a `status` label with `success`, `error`
+or `timeout`. The histogram `dbpulse_operation_failure_duration_seconds` records
+only errors and timeouts, including the active operation at deadline expiry.
+Current database gauges disappear on failure. Read-only checks retain backend
+metadata and retire write-side gauges.
 
 **Query Examples:**
 ```promql
@@ -139,7 +202,7 @@ rate(dbpulse_operation_duration_seconds_sum[5m]) /
 
 # Slow INSERT operations (P99)
 histogram_quantile(0.99,
-  rate(dbpulse_operation_duration_seconds_bucket{operation="insert"}[5m]))
+  rate(dbpulse_operation_duration_seconds_bucket{operation="insert"}[1h]))
 
 # Connection establishment time
 rate(dbpulse_operation_duration_seconds_sum{operation="connect"}[5m]) /
@@ -147,7 +210,7 @@ rate(dbpulse_operation_duration_seconds_sum{operation="connect"}[5m]) /
 
 # Cleanup operation duration (to detect slow DELETEs)
 histogram_quantile(0.95,
-  rate(dbpulse_operation_duration_seconds_bucket{operation="cleanup"}[5m]))
+  rate(dbpulse_operation_duration_seconds_bucket{operation="cleanup"}[1h]))
 ```
 
 ---
@@ -164,7 +227,7 @@ rate(dbpulse_connection_duration_seconds_sum[5m]) /
   rate(dbpulse_connection_duration_seconds_count[5m])
 
 # P99 connection duration
-histogram_quantile(0.99, rate(dbpulse_connection_duration_seconds_bucket[5m]))
+histogram_quantile(0.99, rate(dbpulse_connection_duration_seconds_bucket[1h]))
 ```
 
 ---
@@ -201,7 +264,7 @@ increase(dbpulse_rows_affected_total{operation="delete"}[1h])
 ```promql
 # Success rate
 rate(dbpulse_iterations_total{status="success"}[5m]) /
-  rate(dbpulse_iterations_total[5m]) * 100
+  ignoring(status) sum without(status) (rate(dbpulse_iterations_total[5m])) * 100
 
 # Error rate
 rate(dbpulse_iterations_total{status="error"}[5m])
@@ -301,17 +364,22 @@ changes(dbpulse_database_readonly[5m]) > 0
 #### `dbpulse_tls_handshake_duration_seconds` (Histogram)
 **Labels:** `database` (postgres/mysql)
 
-**Description:** TLS handshake duration (connection establishment time when TLS enabled)
+Since 0.11.0 this measures the Rustls negotiation in the independent
+certificate probe. `dbpulse_tls_probe_tcp_connect_duration_seconds` measures
+its TCP setup including DNS. Cache hits contribute no samples. Allow more
+than the certificate cache TTL (default 1h) for rate queries. Use the
+`connect` operation for the complete SQLx connection on every check.
+Avoid comparing handshake samples across the 0.11.0 upgrade.
 
 **Query Examples:**
 ```promql
 # Average TLS handshake time
-rate(dbpulse_tls_handshake_duration_seconds_sum[5m]) /
-  rate(dbpulse_tls_handshake_duration_seconds_count[5m])
+rate(dbpulse_tls_handshake_duration_seconds_sum[6h]) /
+  rate(dbpulse_tls_handshake_duration_seconds_count[6h])
 
 # P99 TLS handshake
 histogram_quantile(0.99,
-  rate(dbpulse_tls_handshake_duration_seconds_bucket[5m]))
+  rate(dbpulse_tls_handshake_duration_seconds_bucket[24h]))
 ```
 
 #### `dbpulse_tls_connection_errors_total` (Counter)
@@ -345,7 +413,7 @@ sum by (version) (dbpulse_tls_info)
 #### `dbpulse_tls_cert_expiry_days` (Gauge)
 **Labels:** `database` (postgres/mysql)
 
-**Description:** Days until TLS certificate expiration (negative if expired). Only available for MySQL/MariaDB with TLS enabled.
+**Description:** Days until TLS certificate expiration (negative if expired). Available with TLS on PostgreSQL and MySQL/MariaDB.
 
 **Use Case:** Proactive certificate lifecycle management and expiration alerting
 
@@ -380,7 +448,7 @@ min(dbpulse_tls_cert_expiry_days)
 #### Database Down
 ```yaml
 - alert: DatabaseDown
-  expr: dbpuse_pulse == 0
+  expr: dbpulse_pulse == 0
   for: 2m
   labels:
     severity: critical
@@ -406,7 +474,7 @@ min(dbpulse_tls_cert_expiry_days)
 - alert: ConnectionHeldTooLong
   expr: |
     histogram_quantile(0.95,
-      rate(dbpulse_connection_duration_seconds_bucket[5m])) > 5
+      rate(dbpulse_connection_duration_seconds_bucket[1h])) > 5
   for: 5m
   labels:
     severity: warning
@@ -461,7 +529,7 @@ min(dbpulse_tls_cert_expiry_days)
 - alert: SlowDatabaseInserts
   expr: |
     histogram_quantile(0.95,
-      rate(dbpulse_operation_duration_seconds_bucket{operation="insert"}[5m])
+      rate(dbpulse_operation_duration_seconds_bucket{operation="insert"}[1h])
     ) > 1
   for: 10m
   labels:
@@ -474,7 +542,7 @@ min(dbpulse_tls_cert_expiry_days)
 #### High Overall Latency
 ```yaml
 - alert: DatabaseHighLatency
-  expr: histogram_quantile(0.99, rate(dbpulse_runtime_bucket[5m])) > 1
+  expr: histogram_quantile(0.99, rate(dbpulse_runtime_bucket[1h])) > 1
   for: 5m
   labels:
     severity: warning
@@ -576,9 +644,9 @@ min(dbpulse_tls_cert_expiry_days)
 #### Database Health Overview
 ```promql
 # Create a stat panel with multiple queries
-1. dbpuse_pulse (current health)
-2. rate(dbpulse_iterations_total{status="success"}[5m]) / rate(dbpulse_iterations_total[5m]) * 100 (success rate)
-3. histogram_quantile(0.99, rate(dbpulse_runtime_bucket[5m])) (P99 latency)
+1. dbpulse_pulse (current health)
+2. rate(dbpulse_iterations_total{status="success"}[5m]) / ignoring(status) sum without(status) (rate(dbpulse_iterations_total[5m])) * 100 (success rate)
+3. histogram_quantile(0.99, rate(dbpulse_runtime_bucket[1h])) (P99 latency)
 ```
 
 #### Error Breakdown
@@ -605,7 +673,7 @@ rate(dbpulse_operation_duration_seconds_sum{operation="select"}[5m]) /
 ## Troubleshooting
 
 ### No Data Showing
-1. Verify DBPulse is running: `curl http://localhost:8080/metrics`
+1. Verify DBPulse is running: `curl http://localhost:9300/metrics`
 2. Check Prometheus is scraping: Check Prometheus targets page
 3. Verify datasource in Grafana: Configuration > Data Sources
 4. Check time range includes when DBPulse was running
@@ -663,7 +731,7 @@ groups:
       - record: dbpulse:success_rate
         expr: |
           rate(dbpulse_iterations_total{status="success"}[5m]) /
-          rate(dbpulse_iterations_total[5m]) * 100
+          ignoring(status) sum without(status) (rate(dbpulse_iterations_total[5m])) * 100
 
       # Average latency
       - record: dbpulse:latency:avg
@@ -673,7 +741,7 @@ groups:
 
       # P99 latency
       - record: dbpulse:latency:p99
-        expr: histogram_quantile(0.99, rate(dbpulse_runtime_bucket[5m]))
+        expr: histogram_quantile(0.99, rate(dbpulse_runtime_bucket[1h]))
 
       # Error rate by type
       - record: dbpulse:errors:rate

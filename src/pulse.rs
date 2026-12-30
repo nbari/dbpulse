@@ -6,6 +6,7 @@ use crate::{
         TLS_CERT_EXPIRY_DAYS, TLS_CONNECTION_ERRORS, TLS_INFO, encode_metrics,
     },
     queries::{HealthCheckResult, mysql, postgres},
+    timing::{self, CHECK, Check, Sample},
     tls::{TlsConfig, cache::CertCache},
 };
 use ::time::{
@@ -16,7 +17,7 @@ use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use dsn::DSN;
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
-use std::{env::var, net::IpAddr, sync::Arc};
+use std::{env::var, net::IpAddr, sync::Arc, time::Instant};
 use tokio::{net::TcpListener, sync::mpsc, task, time};
 
 const LOG_TIMESTAMP: StaticFormatDescription =
@@ -49,6 +50,8 @@ fn format_rfc3339(now: OffsetDateTime) -> String {
 
 #[derive(Serialize, Deserialize, Debug, Default)]
 struct Pulse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operations: Option<Vec<Sample>>,
     runtime_ms: i64,
     time: String,
     version: String,
@@ -74,6 +77,23 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MonitorOptions {
+    pub detailed: bool,
+    pub jitter: u16,
+    pub size_interval: u32,
+}
+
+impl Default for MonitorOptions {
+    fn default() -> Self {
+        Self {
+            detailed: false,
+            jitter: 0,
+            size_interval: 300,
+        }
+    }
+}
+
 /// Start the monitoring service
 ///
 /// # Errors
@@ -86,6 +106,27 @@ pub async fn start(
     port: u16,
     range: u32,
     tls: TlsConfig,
+) -> anyhow::Result<()> {
+    start_with_options(
+        dsn,
+        interval,
+        listen,
+        port,
+        range,
+        tls,
+        MonitorOptions::default(),
+    )
+    .await
+}
+
+pub(crate) async fn start_with_options(
+    dsn: DSN,
+    interval: u16,
+    listen: Option<IpAddr>,
+    port: u16,
+    range: u32,
+    tls: TlsConfig,
+    options: MonitorOptions,
 ) -> anyhow::Result<()> {
     // An unsupported driver used to be rejected only on the first check, once
     // the metrics listener was already bound and serving. Fail before any of
@@ -155,7 +196,9 @@ pub async fn start(
 
     // check db pulse - keep JoinHandle to detect task failures
     let monitor_handle =
-        task::spawn(async move { run_loop(dsn, interval, range, tls, cert_cache, tx).await });
+        task::spawn(
+            async move { run_loop(dsn, interval, range, tls, cert_cache, tx, options).await },
+        );
 
     // Race between normal operation and monitoring task failure
     let server =
@@ -186,10 +229,14 @@ pub async fn start(
 
 async fn metrics_handler() -> impl IntoResponse {
     match encode_metrics() {
-        Ok(buffer) => (StatusCode::OK, buffer),
+        Ok(buffer) => (
+            [(axum::http::header::CONTENT_TYPE, prometheus::TEXT_FORMAT)],
+            buffer,
+        )
+            .into_response(),
         Err(e) => {
             eprintln!("{e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Vec::new())
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
@@ -279,6 +326,8 @@ fn remaining_sleep_duration(wait_time: Duration, runtime: Duration) -> time::Dur
 
 #[derive(Default)]
 struct LoopLabels {
+    options: MonitorOptions,
+    last_size_check: Option<Instant>,
     version: Option<String>,
     host: Option<String>,
     tls: Option<(String, String)>,
@@ -379,6 +428,26 @@ fn apply_tls_metrics(
         }
     }
 }
+fn clear_write_metrics(database: &str, labels: &mut LoopLabels) {
+    labels.last_size_check = None;
+    let _ = metrics::BLOCKED_SESSIONS.remove_label_values(&[database]);
+    let _ = metrics::DATABASE_SIZE_BYTES.remove_label_values(&[database]);
+    let _ = metrics::TABLE_ROWS.remove_label_values(&[database, "dbpulse_rw"]);
+    let _ = metrics::TABLE_SIZE_BYTES.remove_label_values(&[database, "dbpulse_rw"]);
+}
+
+fn clear_database_metrics(database: &str, labels: &mut LoopLabels) {
+    clear_write_metrics(database, labels);
+    clear_tls_metrics(database, labels);
+    update_database_host_metric(database, None, &mut labels.host);
+    if let Some(version) = labels.version.take() {
+        let _ = DATABASE_VERSION_INFO.remove_label_values(&[database, &version]);
+    }
+    let _ = DATABASE_UPTIME_SECONDS.remove_label_values(&[database]);
+    let _ = DB_READONLY.remove_label_values(&[database]);
+    let _ = metrics::REPLICATION_LAG.remove_label_values(&[database]);
+}
+
 fn record_success(
     database: &str,
     now: OffsetDateTime,
@@ -405,6 +474,7 @@ fn record_success(
     }
 
     if result.read_only {
+        clear_write_metrics(database, labels);
         DB_READONLY.with_label_values(&[database]).set(1);
         PULSE.set(0);
         ITERATIONS_TOTAL
@@ -426,6 +496,9 @@ fn record_success(
 }
 
 fn classify_error_type(database: &str, error: &anyhow::Error) -> &'static str {
+    if let Some(kind) = timing::sql_error_type(error) {
+        return kind;
+    }
     let error_str = format!("{error:#}");
     if error_str.contains("authentication")
         || error_str.contains("password")
@@ -452,12 +525,7 @@ fn record_error(
 ) {
     PULSE.set(0);
     eprintln!("{error}");
-    update_database_host_metric(database, None, &mut labels.host);
-    // The check failed, so whatever TLS state was last observed describes a
-    // connection that no longer exists. Leaving it exported meant a database
-    // that had been unreachable for hours still advertised a healthy
-    // certificate expiry and an active cipher suite.
-    clear_tls_metrics(database, labels);
+    clear_database_metrics(database, labels);
     ITERATIONS_TOTAL
         .with_label_values(&[database, "error"])
         .inc();
@@ -483,6 +551,7 @@ async fn run_iteration(
     labels: &mut LoopLabels,
 ) {
     let mut pulse = Pulse::default();
+    let started = Instant::now();
     let now = OffsetDateTime::now_utc();
     let wait_time = Duration::seconds(every.into());
     pulse.time = format_rfc3339(now);
@@ -504,16 +573,42 @@ async fn run_iteration(
     // certificate probe) can size its own budget against what is actually
     // left, instead of assuming a fixed slice that may no longer exist.
     let check_deadline = tokio::time::Instant::now() + deadline;
-    match time::timeout(
-        deadline,
-        crate::tls::probe::CHECK_DEADLINE.scope(
-            check_deadline,
-            run_health_check(database, dsn, now, range, tls, cert_cache),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(result)) => record_success(database, now, &mut pulse, &result, labels),
+    let refresh_sizes = labels
+        .last_size_check
+        .is_none_or(|last| last.elapsed().as_secs() >= u64::from(labels.options.size_interval));
+    let check = Check {
+        samples: labels.options.detailed.then(Default::default),
+        previous_host: labels.host.clone(),
+        refresh_sizes,
+        sizes_invalidated: std::cell::Cell::new(false),
+    };
+    let outcome = CHECK
+        .scope(check, async {
+            let result = crate::tls::probe::CHECK_DEADLINE
+                .scope(
+                    check_deadline,
+                    time::timeout_at(
+                        check_deadline,
+                        run_health_check(database, dsn, now, range, tls, cert_cache),
+                    ),
+                )
+                .await;
+            pulse.operations =
+                CHECK.with(|check| check.samples.as_ref().map(std::cell::RefCell::take));
+            if CHECK.with(|check| check.sizes_invalidated.get()) {
+                labels.last_size_check = None;
+            } else if let Ok(Ok(info)) = &result
+                && (refresh_sizes || labels.host != info.db_host)
+            {
+                labels.last_size_check = Some(started);
+            }
+            result
+        })
+        .await;
+    match outcome {
+        Ok(Ok(result)) => {
+            record_success(database, now, &mut pulse, &result, labels);
+        }
         Ok(Err(error)) => record_error(database, &error, None, tls, labels),
         Err(_elapsed) => record_error(
             database,
@@ -525,7 +620,7 @@ async fn run_iteration(
     }
 
     timer.observe_duration();
-    let runtime = OffsetDateTime::now_utc() - now;
+    let runtime = Duration::try_from(started.elapsed()).unwrap_or(Duration::MAX);
     pulse.runtime_ms = i64::try_from(runtime.whole_milliseconds()).unwrap_or(i64::MAX);
     LAST_RUNTIME_MS
         .with_label_values(&[database])
@@ -544,8 +639,16 @@ async fn run_loop(
     tls: TlsConfig,
     cert_cache: Arc<CertCache>,
     tx: mpsc::UnboundedSender<()>,
+    options: MonitorOptions,
 ) {
-    let mut labels = LoopLabels::default();
+    let mut labels = LoopLabels {
+        options,
+        ..Default::default()
+    };
+    if options.jitter > 0 {
+        let delay = rand::random_range(0..=u64::from(options.jitter) * 1000);
+        time::sleep(time::Duration::from_millis(delay)).await;
+    }
 
     loop {
         let iteration_result = std::panic::AssertUnwindSafe(run_iteration(
@@ -563,6 +666,9 @@ async fn run_loop(
         if let Err(panic_info) = iteration_result {
             eprintln!("Panic in monitoring loop iteration: {panic_info:?}");
             PULSE.set(0);
+            if let Some(database) = metric_database(&dsn.driver) {
+                clear_database_metrics(database, &mut labels);
+            }
             PANICS_RECOVERED.inc();
             time::sleep(time::Duration::from_secs(every.into())).await;
         }
@@ -1435,6 +1541,61 @@ mod tests {
         update_tls_info_metric(database, None, &mut labels.tls);
         assert_eq!(series_count("dbpulse_tls_info", database), 0);
         assert!(labels.tls.is_none());
+    }
+
+    #[test]
+    fn read_only_and_failed_checks_retire_stale_gauges() {
+        let db = "test-stale-gauges";
+        let mut labels = LoopLabels {
+            last_size_check: Some(Instant::now()),
+            ..LoopLabels::default()
+        };
+        let mut pulse = Pulse::default();
+        metrics::DATABASE_SIZE_BYTES
+            .with_label_values(&[db])
+            .set(42);
+        metrics::BLOCKED_SESSIONS.with_label_values(&[db]).set(3);
+        metrics::TABLE_ROWS
+            .with_label_values(&[db, "dbpulse_rw"])
+            .set(7);
+        metrics::TABLE_SIZE_BYTES
+            .with_label_values(&[db, "dbpulse_rw"])
+            .set(123);
+        metrics::REPLICATION_LAG.with_label_values(&[db]).set(2);
+        record_success(
+            db,
+            OffsetDateTime::now_utc(),
+            &mut pulse,
+            &health_result("18", true),
+            &mut labels,
+        );
+        assert!(labels.last_size_check.is_none());
+        for name in [
+            "dbpulse_database_size_bytes",
+            "dbpulse_blocked_sessions",
+            "dbpulse_table_rows",
+            "dbpulse_table_size_bytes",
+        ] {
+            assert_eq!(series_count(name, db), 0, "{name}");
+        }
+        let observed = [
+            "dbpulse_database_readonly",
+            "dbpulse_database_version_info",
+            "dbpulse_replication_lag_seconds",
+        ];
+        for name in observed {
+            assert_eq!(series_count(name, db), 1, "{name}");
+        }
+        record_error(
+            db,
+            &anyhow::anyhow!("connection refused"),
+            None,
+            &TlsConfig::default(),
+            &mut labels,
+        );
+        for name in observed {
+            assert_eq!(series_count(name, db), 0, "{name}");
+        }
     }
 
     /// Regression: a *failed* check must retire the TLS series too.

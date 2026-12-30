@@ -5,10 +5,11 @@ use super::{
 };
 use crate::{
     metrics::{
-        BLOCKED_SESSIONS, CONNECTION_DURATION, DATABASE_SIZE_BYTES, OPERATION_DURATION,
-        ROWS_AFFECTED, RW_ROW_CONTENTION, TABLE_MAINTENANCE_ERRORS, TABLE_RECREATED, TABLE_ROWS,
-        TABLE_SIZE_BYTES, TLS_CERT_PROBE_ERRORS, TLS_HANDSHAKE_DURATION,
+        BLOCKED_SESSIONS, CONNECTION_DURATION, DATABASE_SIZE_BYTES, ROWS_AFFECTED,
+        RW_ROW_CONTENTION, TABLE_MAINTENANCE_ERRORS, TABLE_RECREATED, TABLE_ROWS, TABLE_SIZE_BYTES,
+        TLS_CERT_PROBE_ERRORS,
     },
+    timing::{measure, sizes_due},
     tls::{
         TlsConfig, TlsMetadata, TlsMode, TlsProbeProtocol,
         cache::{CertCache, get_cert_metadata_cached},
@@ -70,30 +71,48 @@ pub async fn test_rw_with_table(
     let now = utc_from_system_time(now.into())?;
     ensure_crypto_provider();
     let options = mysql_connect_options(dsn, tls);
+    let mut conn = connect_mysql(&options, dsn).await?;
     let conn_start = Instant::now();
-    let mut conn = connect_mysql(&options, dsn, tls).await?;
-    set_mysql_session_timeouts(&mut conn).await?;
-
-    let health_info = fetch_mysql_health_info(&mut conn).await?;
+    measure(
+        "mysql",
+        "ping",
+        sqlx::raw_sql("SELECT 1").execute(&mut conn),
+    )
+    .await?;
+    measure(
+        "mysql",
+        "session_setup",
+        set_mysql_session_timeouts(&mut conn),
+    )
+    .await?;
+    let health_info = measure("mysql", "server_info", fetch_mysql_health_info(&mut conn)).await?;
 
     // Recorded on every check rather than only while read-only: a gauge that
     // stops being written keeps its last value, so a replica promoted to
     // primary would otherwise report its final pre-promotion lag forever.
     maybe_record_mysql_replication_lag(&mut conn).await;
 
-    if mysql_is_read_only(&mut conn).await? {
-        return mysql_read_only_result(dsn, tls, &mut conn, cert_cache, health_info).await;
+    let read_only_reason = health_info
+        .read_only
+        .then_some("Database is in read-only mode");
+    if read_only_reason.is_none() {
+        monitor_mysql_blocked_sessions(&mut conn).await;
+        let id = mysql_read_write_cycle_resilient(&mut conn, now, range, table_name).await?;
+        mysql_cleanup_old_records(&mut conn, table_name).await;
+        if maybe_drop_mysql_table_hourly(&mut conn, now, id, table_name).await {
+            let _ = TABLE_ROWS.remove_label_values(&["mysql", table_name]);
+            let _ = TABLE_SIZE_BYTES.remove_label_values(&["mysql", table_name]);
+            crate::timing::invalidate_sizes();
+        } else {
+            update_mysql_table_rows_metric(&mut conn, table_name).await;
+            if sizes_due(health_info.db_host.as_deref()) {
+                update_mysql_size_metrics(&mut conn, table_name).await;
+            }
+        }
     }
 
-    monitor_mysql_blocked_sessions(&mut conn).await;
-    let id = mysql_read_write_cycle_resilient(&mut conn, now, range, table_name).await?;
-    mysql_cleanup_old_records(&mut conn, table_name).await;
-    update_mysql_table_rows_metric(&mut conn, table_name).await;
-    maybe_drop_mysql_table_hourly(&mut conn, now, id, table_name).await;
-    update_mysql_size_metrics(&mut conn, table_name).await;
-
     let tls_metadata = maybe_extract_mysql_tls(dsn, tls, &mut conn, cert_cache).await;
-    let _ = conn.close().await;
+    let _ = measure("mysql", "close", conn.close()).await;
     CONNECTION_DURATION.observe(conn_start.elapsed().as_secs_f64());
 
     Ok(HealthCheckResult {
@@ -101,8 +120,8 @@ pub async fn test_rw_with_table(
         db_host: health_info.db_host,
         uptime_seconds: health_info.uptime_seconds,
         tls_metadata,
-        read_only: false,
-        read_only_reason: None,
+        read_only: read_only_reason.is_some(),
+        read_only_reason: read_only_reason.map(str::to_owned),
     })
 }
 
@@ -111,13 +130,15 @@ const MYSQL_ERR_NO_SUCH_TABLE: u16 = 1146;
 
 /// Did this fail only because the monitoring table was not there?
 fn is_missing_table_error(error: &anyhow::Error) -> bool {
+    mysql_error_number(error) == Some(MYSQL_ERR_NO_SUCH_TABLE)
+}
+
+fn mysql_error_number(error: &anyhow::Error) -> Option<u16> {
     error
-        .downcast_ref::<sqlx::Error>()
-        .and_then(|err| match err {
-            sqlx::Error::Database(db_err) => db_err.as_error().downcast_ref::<MySqlDatabaseError>(),
-            _ => None,
-        })
-        .is_some_and(|db_err| db_err.number() == MYSQL_ERR_NO_SUCH_TABLE)
+        .downcast_ref::<sqlx::Error>()?
+        .as_database_error()?
+        .try_downcast_ref::<MySqlDatabaseError>()
+        .map(MySqlDatabaseError::number)
 }
 
 /// The write/read half of a check: create the table if needed, prove the server
@@ -130,7 +151,12 @@ async fn mysql_read_write_cycle(
 ) -> Result<u32> {
     ensure_mysql_table(conn, table_name).await?;
     let id = mysql_insert_and_verify(conn, now, range, table_name).await?;
-    mysql_transaction_rollback_test(conn, now, table_name).await?;
+    measure(
+        "mysql",
+        "transaction_test",
+        mysql_transaction_rollback_test(conn, now, table_name),
+    )
+    .await?;
     Ok(id)
 }
 
@@ -159,6 +185,7 @@ async fn mysql_read_write_cycle_resilient(
 }
 
 struct MySqlHealthInfo {
+    read_only: bool,
     version: Option<String>,
     db_host: Option<String>,
     uptime_seconds: Option<i64>,
@@ -202,48 +229,18 @@ fn mysql_connect_options(dsn: &DSN, tls: &TlsConfig) -> MySqlConnectOptions {
     options
 }
 
-fn record_mysql_connect_metrics(tls: &TlsConfig, connect_timer: Instant) {
-    let connect_duration = connect_timer.elapsed().as_secs_f64();
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "connect"])
-        .observe(connect_duration);
-    if tls.mode.is_enabled() {
-        TLS_HANDSHAKE_DURATION
-            .with_label_values(&["mysql"])
-            .observe(connect_duration);
-    }
-}
-
-async fn connect_mysql(
-    options: &MySqlConnectOptions,
-    dsn: &DSN,
-    tls: &TlsConfig,
-) -> Result<MySqlConnection> {
-    let connect_timer = Instant::now();
-    match options.connect().await {
-        Ok(conn) => {
-            record_mysql_connect_metrics(tls, connect_timer);
-            Ok(conn)
+async fn connect_mysql(options: &MySqlConnectOptions, dsn: &DSN) -> Result<MySqlConnection> {
+    match measure("mysql", "connect", options.connect()).await {
+        Err(error) if mysql_error_number(&error) == Some(1049) => {
+            measure(
+                "mysql",
+                "create_database",
+                create_mysql_database(options, dsn),
+            )
+            .await?;
+            measure("mysql", "connect", options.connect()).await
         }
-        Err(err) => {
-            if let sqlx::Error::Database(db_err) = err {
-                if db_err
-                    .as_error()
-                    .downcast_ref::<MySqlDatabaseError>()
-                    .map(MySqlDatabaseError::number)
-                    == Some(1049)
-                {
-                    create_mysql_database(options, dsn).await?;
-                    let conn = options.connect().await?;
-                    record_mysql_connect_metrics(tls, connect_timer);
-                    Ok(conn)
-                } else {
-                    Err(db_err.into())
-                }
-            } else {
-                Err(err.into())
-            }
-        }
+        result => result,
     }
 }
 
@@ -281,15 +278,13 @@ async fn set_mysql_session_timeouts(conn: &mut MySqlConnection) -> Result<()> {
 }
 
 async fn fetch_mysql_health_info(conn: &mut MySqlConnection) -> Result<MySqlHealthInfo> {
-    let version: Option<String> = sqlx::query_scalar("SELECT VERSION()")
-        .fetch_optional(&mut *conn)
+    let row = sqlx::query("SELECT VERSION(), @@hostname, CAST(@@read_only AS SIGNED)")
+        .fetch_one(&mut *conn)
         .await
-        .context("Failed to fetch database version")?;
-    let db_host: Option<String> = sqlx::query_scalar("SELECT @@hostname")
-        .fetch_optional(&mut *conn)
-        .await
-        .ok()
-        .flatten();
+        .context("Failed to fetch MySQL server information")?;
+    let version = row.try_get(0)?;
+    let db_host = row.try_get(1)?;
+    let read_only = row.try_get::<i64, _>(2)? != 0;
     let uptime_seconds = sqlx::query("SHOW GLOBAL STATUS LIKE 'Uptime'")
         .fetch_optional(&mut *conn)
         .await
@@ -302,25 +297,11 @@ async fn fetch_mysql_health_info(conn: &mut MySqlConnection) -> Result<MySqlHeal
         });
 
     Ok(MySqlHealthInfo {
+        read_only,
         version,
         db_host,
         uptime_seconds,
     })
-}
-
-async fn mysql_is_read_only(conn: &mut MySqlConnection) -> Result<bool> {
-    let row = sqlx::query("SELECT @@read_only;")
-        .fetch_one(&mut *conn)
-        .await
-        .context("Failed to check if the database is in read-only mode")?;
-
-    Ok(row.try_get::<i64, _>(0).map_or_else(
-        |_| {
-            row.try_get::<String, _>(0)
-                .is_ok_and(|val| val.to_uppercase() == "ON" || val == "1")
-        },
-        |val| val != 0,
-    ))
 }
 
 /// Column reporting replica delay.
@@ -340,7 +321,13 @@ async fn maybe_record_mysql_replication_lag(conn: &mut MySqlConnection) {
     let mut lag = None;
 
     for statement in REPLICA_STATUS_STATEMENTS {
-        match sqlx::query(statement).fetch_optional(&mut *conn).await {
+        match measure(
+            "mysql",
+            "replication",
+            sqlx::query(statement).fetch_optional(&mut *conn),
+        )
+        .await
+        {
             // Understood, and this server is a replica.
             Ok(Some(row)) => {
                 lag = REPLICA_LAG_COLUMNS
@@ -348,10 +335,10 @@ async fn maybe_record_mysql_replication_lag(conn: &mut MySqlConnection) {
                     .find_map(|column| row.try_get::<Option<i64>, _>(*column).ok().flatten());
                 break;
             }
-            // Understood, but no replica configured: nothing to report.
-            Ok(None) => break,
             // Statement unknown on this server version; try the other spelling.
-            Err(_) => {}
+            Err(error) if mysql_error_number(&error) == Some(1064) => {}
+            // A different spelling cannot repair a timeout or missing grant.
+            Ok(None) | Err(_) => break,
         }
     }
 
@@ -359,24 +346,6 @@ async fn maybe_record_mysql_replication_lag(conn: &mut MySqlConnection) {
     // rather than leaving the previous sample frozen in place, which would
     // describe a halted replica as healthy for as long as the process lives.
     record_replication_lag("mysql", lag);
-}
-
-async fn mysql_read_only_result(
-    dsn: &DSN,
-    tls: &TlsConfig,
-    conn: &mut MySqlConnection,
-    cert_cache: &CertCache,
-    health_info: MySqlHealthInfo,
-) -> Result<HealthCheckResult> {
-    let tls_metadata = maybe_extract_mysql_tls(dsn, tls, conn, cert_cache).await;
-    Ok(HealthCheckResult {
-        version: health_info.version.unwrap_or_default(),
-        db_host: health_info.db_host,
-        uptime_seconds: health_info.uptime_seconds,
-        tls_metadata,
-        read_only: true,
-        read_only_reason: Some("Database is in read-only mode".to_string()),
-    })
 }
 
 async fn monitor_mysql_blocked_sessions(conn: &mut MySqlConnection) {
@@ -388,10 +357,14 @@ async fn monitor_mysql_blocked_sessions(conn: &mut MySqlConnection) {
     // `LIKE '%lock%'` is already case-insensitive under MySQL's default
     // collation, so the `'%Locked%'` alternative it was OR-ed with matched
     // nothing the first pattern had not matched already.
-    match sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM information_schema.processlist WHERE state LIKE '%lock%'",
+    match measure(
+        "mysql",
+        "blocked_sessions",
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM information_schema.processlist WHERE state LIKE '%lock%'",
+        )
+        .fetch_optional(&mut *conn),
     )
-    .fetch_optional(&mut *conn)
     .await
     {
         Ok(Some(blocked_count)) => {
@@ -419,11 +392,12 @@ async fn ensure_mysql_table(conn: &mut MySqlConnection, table_name: &str) -> Res
         ) ENGINE=InnoDB
         "
     );
-    let create_table_timer = Instant::now();
-    conn.execute(AssertSqlSafe(create_table_sql)).await?;
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "create_table"])
-        .observe(create_table_timer.elapsed().as_secs_f64());
+    measure(
+        "mysql",
+        "create_table",
+        conn.execute(AssertSqlSafe(create_table_sql)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -444,16 +418,16 @@ async fn mysql_insert_and_verify(
         t1 = VALUES(t1), uuid = VALUES(uuid)
         "
     );
-    let insert_timer = Instant::now();
-    let insert_result = sqlx::query(AssertSqlSafe(insert_sql))
-        .bind(id)
-        .bind(now.unix_timestamp())
-        .bind(uuid.to_string())
-        .execute(&mut *conn)
-        .await?;
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "insert"])
-        .observe(insert_timer.elapsed().as_secs_f64());
+    let insert_result = measure(
+        "mysql",
+        "insert",
+        sqlx::query(AssertSqlSafe(insert_sql))
+            .bind(id)
+            .bind(now.unix_timestamp())
+            .bind(uuid.to_string())
+            .execute(&mut *conn),
+    )
+    .await?;
     ROWS_AFFECTED
         .with_label_values(&["mysql", "insert"])
         .inc_by(insert_result.rows_affected());
@@ -465,15 +439,15 @@ async fn mysql_insert_and_verify(
         WHERE id = ?
         "
     );
-    let select_timer = Instant::now();
-    let row: Option<(i64, String)> = sqlx::query_as(AssertSqlSafe(select_sql))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
-        .context("Failed to query the database")?;
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "select"])
-        .observe(select_timer.elapsed().as_secs_f64());
+    let row: Option<(i64, String)> = measure(
+        "mysql",
+        "select",
+        sqlx::query_as(AssertSqlSafe(select_sql))
+            .bind(id)
+            .fetch_optional(&mut *conn),
+    )
+    .await
+    .context("Failed to query the database")?;
 
     // The row just written is gone: another instance's cleanup or hourly drop
     // removed it between the upsert and the read-back (a drop surfaces as
@@ -516,8 +490,7 @@ async fn mysql_transaction_rollback_test(
         i32::try_from(rollback_seed).context("rollback test id out of range for MySQL INT")?;
     let rollback_uuid = Uuid::new_v4().to_string();
 
-    let transaction_timer = Instant::now();
-    let mut tx = conn.begin().await?;
+    let mut tx = measure("mysql", "begin", conn.begin()).await?;
     let insert_tx_sql = format!(
         "INSERT INTO {table_name} (id, t1, uuid) VALUES (?, 999, ?) ON DUPLICATE KEY UPDATE t1 = 999"
     );
@@ -544,7 +517,7 @@ async fn mysql_transaction_rollback_test(
             "Transaction update failed: expected 0, got {updated_value:?}"
         ));
     }
-    tx.rollback().await?;
+    measure("mysql", "rollback", tx.rollback()).await?;
 
     let select_rollback_sql = format!("SELECT t1 FROM {table_name} WHERE id = ?");
     let rolled_back_value: Option<i64> = sqlx::query_scalar(AssertSqlSafe(select_rollback_sql))
@@ -555,9 +528,6 @@ async fn mysql_transaction_rollback_test(
         return Err(anyhow!("Transaction rollback failed: value is still 0"));
     }
 
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "transaction_test"])
-        .observe(transaction_timer.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -568,27 +538,33 @@ async fn mysql_cleanup_old_records(conn: &mut MySqlConnection, table_name: &str)
     // rows far newer than an hour old on any server not running in UTC.
     let delete_old_sql =
         format!("DELETE FROM {table_name} WHERE t2 < NOW() - INTERVAL 1 HOUR LIMIT 10000");
-    let cleanup_timer = Instant::now();
-    if let Ok(delete_result) = sqlx::query(AssertSqlSafe(delete_old_sql))
-        .execute(&mut *conn)
-        .await
+    match measure(
+        "mysql",
+        "cleanup",
+        sqlx::query(AssertSqlSafe(delete_old_sql)).execute(&mut *conn),
+    )
+    .await
     {
-        ROWS_AFFECTED
+        Ok(result) => ROWS_AFFECTED
             .with_label_values(&["mysql", "delete"])
-            .inc_by(delete_result.rows_affected());
+            .inc_by(result.rows_affected()),
+        Err(_) => TABLE_MAINTENANCE_ERRORS
+            .with_label_values(&["mysql", "cleanup"])
+            .inc(),
     }
-    OPERATION_DURATION
-        .with_label_values(&["mysql", "cleanup"])
-        .observe(cleanup_timer.elapsed().as_secs_f64());
 }
 
 async fn update_mysql_table_rows_metric(conn: &mut MySqlConnection, table_name: &str) {
     let row_count_sql = format!(
         "SELECT CAST(table_rows AS SIGNED) FROM information_schema.TABLES WHERE table_schema = DATABASE() AND table_name = '{table_name}'"
     );
-    match sqlx::query_scalar::<_, Option<i64>>(AssertSqlSafe(row_count_sql))
-        .fetch_optional(&mut *conn)
-        .await
+    match measure(
+        "mysql",
+        "table_rows",
+        sqlx::query_scalar::<_, Option<i64>>(AssertSqlSafe(row_count_sql))
+            .fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(Some(row_count))) => {
             TABLE_ROWS
@@ -600,11 +576,14 @@ async fn update_mysql_table_rows_metric(conn: &mut MySqlConnection, table_name: 
             // table is gone). Fall back to an exact count, and retire the series
             // if even that yields nothing rather than leaving a stale figure.
             let count_sql = format!("SELECT COUNT(*) FROM {table_name}");
-            let exact = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
-                .fetch_optional(&mut *conn)
-                .await
-                .ok()
-                .flatten();
+            let exact = measure(
+                "mysql",
+                "count",
+                sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql)).fetch_optional(&mut *conn),
+            )
+            .await
+            .ok()
+            .flatten();
             set_or_retire(&TABLE_ROWS, &["mysql", table_name], exact);
         }
         Err(e) => {
@@ -619,51 +598,62 @@ async fn maybe_drop_mysql_table_hourly(
     now: OffsetDateTime,
     id: u32,
     table_name: &str,
-) {
+) -> bool {
     if now.minute() != 0 || id >= 5 {
-        return;
+        return false;
     }
 
     let count_sql = format!("SELECT COUNT(*) FROM {table_name}");
-    let exact_count = match sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
-        .fetch_optional(&mut *conn)
-        .await
+    let exact_count = match measure(
+        "mysql",
+        "count",
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql)).fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(count)) => count,
         // No row means the table is gone; another instance already dropped it,
         // which is the outcome this function was trying to reach.
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(_) => {
             TABLE_MAINTENANCE_ERRORS
                 .with_label_values(&["mysql", "count"])
                 .inc();
-            return;
+            return false;
         }
     };
 
     if exact_count >= 100_000 {
-        return;
+        return false;
     }
 
     let drop_table_sql = format!("DROP TABLE IF EXISTS {table_name}");
-    if sqlx::query(AssertSqlSafe(drop_table_sql))
-        .execute(&mut *conn)
-        .await
-        .is_err()
+    if measure(
+        "mysql",
+        "drop",
+        sqlx::query(AssertSqlSafe(drop_table_sql)).execute(&mut *conn),
+    )
+    .await
+    .is_err()
     {
         TABLE_MAINTENANCE_ERRORS
             .with_label_values(&["mysql", "drop"])
             .inc();
+        return false;
     }
+    true
 }
 
 async fn update_mysql_size_metrics(conn: &mut MySqlConnection, table_name: &str) {
     let size_sql = format!(
         "SELECT CAST(COALESCE(data_length, 0) + COALESCE(index_length, 0) AS SIGNED) FROM information_schema.TABLES WHERE table_schema = DATABASE() AND table_name = '{table_name}'"
     );
-    match sqlx::query_scalar::<_, i64>(AssertSqlSafe(size_sql))
-        .fetch_optional(&mut *conn)
-        .await
+    match measure(
+        "mysql",
+        "table_size",
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(size_sql)).fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(table_bytes)) => {
             TABLE_SIZE_BYTES
@@ -682,11 +672,11 @@ async fn update_mysql_size_metrics(conn: &mut MySqlConnection, table_name: &str)
         }
     }
 
-    match sqlx::query_scalar::<_, i64>(
+    match measure("mysql", "database_size", sqlx::query_scalar::<_, i64>(
         "SELECT CAST(SUM(COALESCE(data_length, 0) + COALESCE(index_length, 0)) AS SIGNED) FROM information_schema.TABLES WHERE table_schema = DATABASE()",
     )
     .fetch_optional(&mut *conn)
-    .await
+    ).await
     {
         Ok(Some(db_size)) => {
             DATABASE_SIZE_BYTES.with_label_values(&["mysql"]).set(db_size);
@@ -739,9 +729,12 @@ async fn extract_tls_metadata(
     }
 
     // Query SSL status variables
-    let rows = sqlx::query("SHOW STATUS LIKE 'Ssl%'")
-        .fetch_all(conn)
-        .await?;
+    let rows = measure(
+        "mysql",
+        "tls_info",
+        sqlx::query("SHOW STATUS LIKE 'Ssl%'").fetch_all(conn),
+    )
+    .await?;
 
     let mut tls_version: Option<String> = None;
     let mut tls_cipher: Option<String> = None;

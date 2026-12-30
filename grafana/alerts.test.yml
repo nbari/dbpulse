@@ -1,0 +1,35 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      # Two successful connections per minute. Latency rises from 5 to 30 ms.
+      - series: 'dbpulse_operation_duration_seconds_count{operation="connect",instance="slow"}'
+        values: '0+2x1500'
+      - series: 'dbpulse_operation_duration_seconds_sum{operation="connect",instance="slow"}'
+        values: '0+0.01x1440 14.46+0.06x59'
+      # 1 to 4 ms stays below the absolute threshold.
+      - series: 'dbpulse_operation_duration_seconds_count{operation="connect",instance="fast"}'
+        values: '0+2x1500'
+      - series: 'dbpulse_operation_duration_seconds_sum{operation="connect",instance="fast"}'
+        values: '0+0.002x1440 2.888+0.008x59'
+      # A new client has too little history.
+      - series: 'dbpulse_operation_duration_seconds_count{operation="connect",instance="new"}'
+        values: '_x1420 0+2x80'
+      - series: 'dbpulse_operation_duration_seconds_sum{operation="connect",instance="new"}'
+        values: '_x1420 0+0.01x20 0.26+0.06x59'
+    alert_rule_test:
+      - eval_time: 24h10m
+        alertname: DBPulseConnectionLatencyRegression
+        exp_alerts: []
+      - eval_time: 24h30m
+        alertname: DBPulseConnectionLatencyRegression
+        exp_alerts:
+          - exp_labels:
+              instance: slow
+              operation: connect
+              severity: warning
+            exp_annotations:
+              summary: Fresh connections slowed down on slow
+              description: Compare connect with ping, the client build, TLS probes and backend host in the dbpulse dashboard.

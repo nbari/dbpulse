@@ -711,3 +711,54 @@ async fn test_postgres_replication_lag_truth_table() {
         assert_eq!(got, *want, "{what}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL container"]
+async fn existing_index_avoids_ddl_lock_and_missing_index_reports_timeout() {
+    if skip_if_no_postgres() {
+        return;
+    }
+    let table = test_table_name("index_lock");
+    let dsn = parse_dsn(POSTGRES_DSN);
+    let now = OffsetDateTime::now_utc().replace_minute(15).unwrap();
+    let tls = TlsConfig::default();
+    let cache = CertCache::new(Duration::from_mins(5));
+    let check = || postgres::test_rw_with_table(&dsn, now, 100, &tls, &cache, &table);
+    check().await.unwrap();
+
+    // ROW EXCLUSIVE lets the health check write but conflicts with CREATE INDEX.
+    let mut conn = PgConnection::connect(POSTGRES_URL).await.unwrap();
+    let lock = format!("LOCK TABLE {table} IN ROW EXCLUSIVE MODE");
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(lock.clone()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(1500), check())
+        .await
+        .expect("an existing index must bypass the 2s DDL lock timeout")
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    sqlx::query(AssertSqlSafe(format!("DROP INDEX idx_{table}_t2")))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(lock))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let attempts = dbpulse::metrics::OPERATION_ATTEMPTS.with_label_values(&[
+        "postgres",
+        "create_index",
+        "timeout",
+    ]);
+    let errors =
+        dbpulse::metrics::TABLE_MAINTENANCE_ERRORS.with_label_values(&["postgres", "create_index"]);
+    let before = (attempts.get(), errors.get());
+    assert!(!check().await.unwrap().read_only);
+    assert!(attempts.get() > before.0);
+    assert!(errors.get() > before.1);
+    tx.rollback().await.unwrap();
+}

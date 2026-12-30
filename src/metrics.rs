@@ -35,6 +35,63 @@ where
     }
 }
 
+fn latency(name: &str, help: &str) -> HistogramOpts {
+    HistogramOpts::new(name, help).buckets(vec![
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.02, 0.025, 0.04, 0.05, 0.075, 0.1,
+        0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+    ])
+}
+
+static BUILD_INFO: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge_with_registry!(
+        opts!("dbpulse_build_info", "Client build and dependency versions")
+            .const_label("version", env!("CARGO_PKG_VERSION"))
+            .const_label("sqlx_version", env!("DBPULSE_SQLX_VERSION"))
+            .const_label("rustls_version", env!("DBPULSE_RUSTLS_VERSION"))
+            .const_label("aws_lc_rs_version", env!("DBPULSE_AWS_LC_RS_VERSION"))
+            .const_label("tokio_version", env!("DBPULSE_TOKIO_VERSION"))
+            .const_label("target", env!("DBPULSE_TARGET")),
+        &REGISTRY
+    )
+    .or_exit("build info can be created")
+});
+
+pub static OPERATION_ATTEMPTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec_with_registry!(
+        opts!(
+            "dbpulse_operation_attempts_total",
+            "Operation attempts by outcome"
+        ),
+        &["database", "operation", "status"],
+        &REGISTRY
+    )
+    .or_exit("operation attempts can be created")
+});
+
+pub static OPERATION_FAILURE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec_with_registry!(
+        latency(
+            "dbpulse_operation_failure_duration_seconds",
+            "Elapsed time of failed or timed out operations"
+        ),
+        &["database", "operation", "status"],
+        &REGISTRY
+    )
+    .or_exit("failed operation histogram can be created")
+});
+
+pub static TLS_TCP_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
+    register_histogram_vec_with_registry!(
+        latency(
+            "dbpulse_tls_probe_tcp_connect_duration_seconds",
+            "Certificate probe TCP connection time including address resolution"
+        ),
+        &["database"],
+        &REGISTRY
+    )
+    .or_exit("probe TCP histogram can be created")
+});
+
 pub static PULSE: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge_with_registry!("dbpulse_pulse", "1 ok, 0 error", &REGISTRY)
         .or_exit("metric can be created")
@@ -42,7 +99,7 @@ pub static PULSE: LazyLock<IntGauge> = LazyLock::new(|| {
 
 pub static RUNTIME: LazyLock<Histogram> = LazyLock::new(|| {
     register_histogram_with_registry!(
-        HistogramOpts::new("dbpulse_runtime", "pulse latency in seconds"),
+        latency("dbpulse_runtime", "pulse latency in seconds"),
         &REGISTRY
     )
     .or_exit("metric can be created")
@@ -51,9 +108,9 @@ pub static RUNTIME: LazyLock<Histogram> = LazyLock::new(|| {
 // TLS-specific metrics
 pub static TLS_HANDSHAKE_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec_with_registry!(
-        HistogramOpts::new(
+        latency(
             "dbpulse_tls_handshake_duration_seconds",
-            "TLS handshake duration in seconds"
+            "Rustls negotiation on a fresh certificate probe, in seconds"
         ),
         &["database"],
         &REGISTRY
@@ -169,7 +226,7 @@ pub static DB_ERRORS: LazyLock<IntCounterVec> = LazyLock::new(|| {
 
 pub static OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
     register_histogram_vec_with_registry!(
-        HistogramOpts::new(
+        latency(
             "dbpulse_operation_duration_seconds",
             "Duration of specific database operations"
         ),
@@ -181,7 +238,7 @@ pub static OPERATION_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
 
 pub static CONNECTION_DURATION: LazyLock<Histogram> = LazyLock::new(|| {
     register_histogram_with_registry!(
-        HistogramOpts::new(
+        latency(
             "dbpulse_connection_duration_seconds",
             "Time connection is held open"
         ),
@@ -278,7 +335,7 @@ pub static RW_ROW_CONTENTION: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .or_exit("metric can be created")
 });
 
-/// Failures of the best-effort hourly table maintenance.
+/// Failures of best-effort table maintenance.
 ///
 /// The `DROP TABLE` that keeps the monitoring table from growing without bound
 /// is deliberately not fatal -- a monitor that stops reporting because it could
@@ -384,7 +441,7 @@ pub const ERROR_TYPES: [&str; 5] = [
 /// Pre-created at startup for the same reason as [`ERROR_TYPES`]: a counter
 /// that only springs into existence on first failure cannot be alerted on with
 /// a rate/increase expression until it has already failed once.
-pub const TABLE_MAINTENANCE_OPERATIONS: [&str; 2] = ["count", "drop"];
+pub const TABLE_MAINTENANCE_OPERATIONS: [&str; 4] = ["count", "drop", "cleanup", "create_index"];
 
 /// Force registration of every metric with the registry.
 ///
@@ -395,6 +452,7 @@ pub const TABLE_MAINTENANCE_OPERATIONS: [&str; 2] = ["count", "drop"];
 /// not match a comparison. Call this once at startup so the full metric surface
 /// exists from the very first scrape, before any health check has completed.
 pub fn init(database: Option<&str>) {
+    BUILD_INFO.set(1);
     LazyLock::force(&PULSE);
     LazyLock::force(&RUNTIME);
     LazyLock::force(&TLS_HANDSHAKE_DURATION);
@@ -408,6 +466,9 @@ pub fn init(database: Option<&str>) {
     LazyLock::force(&LAST_RUNTIME_MS);
     LazyLock::force(&DB_ERRORS);
     LazyLock::force(&OPERATION_DURATION);
+    LazyLock::force(&OPERATION_ATTEMPTS);
+    LazyLock::force(&OPERATION_FAILURE_DURATION);
+    LazyLock::force(&TLS_TCP_DURATION);
     LazyLock::force(&CONNECTION_DURATION);
     LazyLock::force(&ROWS_AFFECTED);
     LazyLock::force(&ITERATIONS_TOTAL);
@@ -437,7 +498,15 @@ pub fn init(database: Option<&str>) {
     }
     TABLE_RECREATED.with_label_values(&[database]);
     RW_ROW_CONTENTION.with_label_values(&[database]);
+    for operation in crate::timing::operations(database) {
+        for status in ["success", "error", "timeout"] {
+            OPERATION_ATTEMPTS.with_label_values(&[database, operation, status]);
+        }
+    }
     for operation in TABLE_MAINTENANCE_OPERATIONS {
+        if operation == "create_index" && database != "postgres" {
+            continue;
+        }
         TABLE_MAINTENANCE_ERRORS.with_label_values(&[database, operation]);
     }
     DB_READONLY.with_label_values(&[database]).set(0);

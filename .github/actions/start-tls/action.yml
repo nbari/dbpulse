@@ -1,0 +1,86 @@
+name: Start TLS databases
+description: Start local PostgreSQL and MariaDB fixtures accepting plain and TLS connections
+runs:
+  using: composite
+  steps:
+    - name: Generate TLS certificates
+      shell: bash
+      run: |
+        ./scripts/gen-certs.sh
+        # Make MariaDB keys readable
+        chmod 644 .certs/mariadb/server.key .certs/mariadb/server-othername.key
+
+    - name: Prepare PostgreSQL with TLS
+      shell: bash
+      run: |
+        # Create custom PostgreSQL image with certificates
+        cat > Dockerfile.postgres-tls <<EOF
+        FROM postgres:18-alpine
+        COPY .certs/postgres/server.crt /var/lib/postgresql/server.crt
+        COPY .certs/postgres/server.key /var/lib/postgresql/server.key
+        COPY .certs/postgres/server-othername.crt /var/lib/postgresql/server-othername.crt
+        COPY .certs/postgres/server-othername.key /var/lib/postgresql/server-othername.key
+        COPY .certs/postgres/ca.crt /var/lib/postgresql/ca.crt
+        RUN chown postgres:postgres /var/lib/postgresql/server.* /var/lib/postgresql/server-othername.* /var/lib/postgresql/ca.crt && \
+            chmod 600 /var/lib/postgresql/server.key /var/lib/postgresql/server-othername.key && \
+            chmod 644 /var/lib/postgresql/server.crt /var/lib/postgresql/server-othername.crt /var/lib/postgresql/ca.crt
+        EOF
+        docker build -t postgres-tls:test -f Dockerfile.postgres-tls .
+
+    - name: Start PostgreSQL with TLS
+      shell: bash
+      run: |
+        docker run -d \
+          --name postgres-tls \
+          -e POSTGRES_USER=postgres \
+          -e POSTGRES_PASSWORD=secret \
+          -e POSTGRES_DB=testdb \
+          -p 127.0.0.1:5432:5432 \
+          postgres-tls:test \
+          -c ssl=on \
+          -c ssl_cert_file=/var/lib/postgresql/server.crt \
+          -c ssl_key_file=/var/lib/postgresql/server.key \
+          -c ssl_ca_file=/var/lib/postgresql/ca.crt \
+          -c ssl_min_protocol_version=TLSv1.2
+
+        # Wait for PostgreSQL
+        for i in {1..30}; do
+          if docker exec postgres-tls pg_isready -h 127.0.0.1 -U postgres 2>/dev/null; then
+            echo "PostgreSQL is ready!"
+            break
+          fi
+          echo "Waiting for PostgreSQL... ($i/30)"
+          if [[ $i == 30 ]]; then exit 1; fi
+          sleep 2
+        done
+
+    - name: Start MariaDB with TLS
+      shell: bash
+      run: |
+        docker run -d \
+          --name mariadb-tls \
+          -e MARIADB_USER=dbpulse \
+          -e MARIADB_PASSWORD=secret \
+          -e MARIADB_ROOT_PASSWORD=secret \
+          -e MARIADB_DATABASE=testdb \
+          -p 127.0.0.1:3306:3306 \
+          -v "$PWD/.certs/mariadb/server.crt:/etc/mysql/ssl/server.crt:ro" \
+          -v "$PWD/.certs/mariadb/server.key:/etc/mysql/ssl/server.key:ro" \
+          -v "$PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro" \
+          mariadb:12 \
+          --ssl-cert=/etc/mysql/ssl/server.crt \
+          --ssl-key=/etc/mysql/ssl/server.key \
+          --ssl-ca=/etc/mysql/ssl/ca.crt \
+          --require-secure-transport=OFF \
+          --tls-version=TLSv1.2,TLSv1.3
+
+        # Wait for MariaDB
+        for i in {1..30}; do
+          if docker exec mariadb-tls mariadb -h 127.0.0.1 -u dbpulse -psecret -D testdb -e "SELECT 1" &>/dev/null; then
+            echo "MariaDB is ready!"
+            break
+          fi
+          echo "Waiting for MariaDB... ($i/30)"
+          if [[ $i == 30 ]]; then exit 1; fi
+          sleep 2
+        done

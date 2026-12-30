@@ -1,0 +1,42 @@
+name: Connection latency report
+on:
+  workflow_dispatch:
+  push:
+    branches: [sandbox, develop, main]
+    paths:
+      - Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build latest stable tag and candidate with their lockfiles
+        shell: bash
+        run: |
+          tag=$(git tag --merged HEAD --sort=-v:refname | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p')
+          test -n "$tag"
+          git worktree add --detach "$RUNNER_TEMP/stable" "refs/tags/$tag"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/stable/Cargo.toml"
+          cargo build --locked --release
+          {
+            echo "Built with $(rustc --version)"
+            for root in "$RUNNER_TEMP/stable" "$GITHUB_WORKSPACE"; do
+              echo
+              cargo tree --manifest-path "$root/Cargo.toml" --locked --prefix none --depth 1 |
+                awk '/^(dbpulse|sqlx|tokio|rustls) v/ { print "- " $1 " " $2 }'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/start-tls
+      - name: Compare plain and TLS connections
+        run: |
+          python3 scripts/compare-latency.py "$RUNNER_TEMP/stable/target/release/dbpulse" target/release/dbpulse | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

@@ -46,18 +46,18 @@ axum = "0.8"
 clap = { version = "4.6", features = ["env"]}
 dsn = "1"
 futures = "0.3"
-rustls = { version = "0.23", default-features = false, features = ["ring", "log", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "log", "std"] }
 rustls-pemfile = "2"
 x509-parser = "0.18"
 prometheus = { version = "0.14", features = ["process"] }
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqlx = { version = "0.9", features = ["mysql", "postgres", "runtime-tokio", "uuid", "tls-rustls"] }
+sqlx = { version = "0.9", features = ["mysql", "postgres", "runtime-tokio", "uuid", "tls-rustls-aws-lc-rs"] }
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version ="1", features = ["full"]}
 tokio-rustls = "0.26"
-uuid = { version = "1.29", features = ["v4"] }
+uuid = { version = "1.30", features = ["v4"] }
 webpki-roots = "1.0"
 
 [package.metadata.generate-rpm]

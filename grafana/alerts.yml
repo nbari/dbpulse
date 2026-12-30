@@ -1,0 +1,24 @@
+groups:
+  - name: dbpulse-connection-latency
+    interval: 1m
+    rules:
+      - record: dbpulse:connect_seconds:mean15m
+        expr: |
+          rate(dbpulse_operation_duration_seconds_sum{operation="connect"}[15m])
+          / rate(dbpulse_operation_duration_seconds_count{operation="connect"}[15m])
+      - record: dbpulse:connect_seconds:baseline24h
+        expr: |
+          rate(dbpulse_operation_duration_seconds_sum{operation="connect"}[24h] offset 15m)
+          / rate(dbpulse_operation_duration_seconds_count{operation="connect"}[24h] offset 15m)
+      - alert: DBPulseConnectionLatencyRegression
+        expr: |
+          (dbpulse:connect_seconds:mean15m > 2 * dbpulse:connect_seconds:baseline24h)
+          and (dbpulse:connect_seconds:mean15m - dbpulse:connect_seconds:baseline24h > 0.010)
+          and (increase(dbpulse_operation_duration_seconds_count{operation="connect"}[15m]) >= 10)
+          and (increase(dbpulse_operation_duration_seconds_count{operation="connect"}[24h] offset 15m) >= 120)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Fresh connections slowed down on {{ $labels.instance }}'
+          description: 'Compare connect with ping, the client build, TLS probes and backend host in the dbpulse dashboard.'

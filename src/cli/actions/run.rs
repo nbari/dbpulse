@@ -1,7 +1,7 @@
 use super::Action;
 
 /// Execute the action's business logic by delegating to the appropriate module
-pub async fn execute(action: Action) -> anyhow::Result<()> {
+pub async fn execute(action: Action, options: crate::pulse::MonitorOptions) -> anyhow::Result<()> {
     match action {
         Action::Monitor {
             dsn,
@@ -10,6 +10,8 @@ pub async fn execute(action: Action) -> anyhow::Result<()> {
             port,
             range,
             tls,
-        } => crate::pulse::start(dsn, interval, listen, port, range, tls).await,
+        } => {
+            crate::pulse::start_with_options(dsn, interval, listen, port, range, tls, options).await
+        }
     }
 }

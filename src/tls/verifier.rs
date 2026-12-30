@@ -1,4 +1,4 @@
-use super::TlsMetadata;
+use super::{TlsMetadata, probe::CRYPTO_PROVIDER};
 use anyhow::{Result, anyhow};
 use rustls::{
     CertificateError, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
@@ -79,15 +79,7 @@ impl CertCapturingVerifier {
     /// Returns an error if the `WebPKI` verifier cannot be built
     pub fn new() -> Result<Self> {
         let root_store: RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
-        let inner_verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| anyhow!("failed to build WebPKI verifier: {e}"))?;
-
-        Ok(Self {
-            captured: Arc::new(Mutex::new(None)),
-            inner_verifier,
-            accept_invalid_hostnames: false,
-        })
+        Self::with_root_certificates(root_store, false)
     }
 
     /// Create a verifier with custom root certificates
@@ -104,9 +96,12 @@ impl CertCapturingVerifier {
         root_store: RootCertStore,
         accept_invalid_hostnames: bool,
     ) -> Result<Self> {
-        let inner_verifier = WebPkiServerVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| anyhow!("failed to build WebPKI verifier: {e}"))?;
+        let inner_verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(root_store),
+            Arc::clone(&CRYPTO_PROVIDER),
+        )
+        .build()
+        .map_err(|e| anyhow!("failed to build WebPKI verifier: {e}"))?;
 
         Ok(Self {
             captured: Arc::new(Mutex::new(None)),
@@ -220,12 +215,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use rustls::crypto::ring::default_provider;
     use std::{io::Cursor, time::Duration};
-
-    fn ensure_crypto_provider() {
-        let _ = rustls::crypto::CryptoProvider::install_default(default_provider());
-    }
 
     /// CA that issued [`MISMATCH_PEM`].
     const CA_PEM: &[u8] = include_bytes!("testdata/ca.crt");
@@ -264,7 +254,6 @@ mod tests {
         accept_invalid_hostnames: bool,
         now_secs: u64,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
-        ensure_crypto_provider();
         let verifier = CertCapturingVerifier::with_root_certificates(
             root_store(ca_pem),
             accept_invalid_hostnames,
@@ -346,7 +335,6 @@ mod tests {
     /// operator can still be told *which* certificate was rejected.
     #[test]
     fn metadata_is_captured_during_verification() {
-        ensure_crypto_provider();
         let verifier =
             CertCapturingVerifier::with_root_certificates(root_store(CA_PEM), false).unwrap();
         let mut chain = load_certs(MISMATCH_PEM);
@@ -369,14 +357,12 @@ mod tests {
 
     #[test]
     fn test_verifier_creation() {
-        ensure_crypto_provider();
         let verifier = CertCapturingVerifier::new();
         assert!(verifier.is_ok());
     }
 
     #[test]
     fn test_captured_initially_none() {
-        ensure_crypto_provider();
         let verifier = CertCapturingVerifier::new().unwrap();
         assert!(verifier.get_captured().is_none());
     }

@@ -5,10 +5,11 @@ use super::{
 };
 use crate::{
     metrics::{
-        BLOCKED_SESSIONS, CONNECTION_DURATION, DATABASE_SIZE_BYTES, OPERATION_DURATION,
-        ROWS_AFFECTED, RW_ROW_CONTENTION, TABLE_MAINTENANCE_ERRORS, TABLE_RECREATED, TABLE_ROWS,
-        TABLE_SIZE_BYTES, TLS_CERT_PROBE_ERRORS, TLS_HANDSHAKE_DURATION,
+        BLOCKED_SESSIONS, CONNECTION_DURATION, DATABASE_SIZE_BYTES, ROWS_AFFECTED,
+        RW_ROW_CONTENTION, TABLE_MAINTENANCE_ERRORS, TABLE_RECREATED, TABLE_ROWS, TABLE_SIZE_BYTES,
+        TLS_CERT_PROBE_ERRORS,
     },
+    timing::{measure, sizes_due},
     tls::{
         TlsConfig, TlsMetadata, TlsMode, TlsProbeProtocol,
         cache::{CertCache, get_cert_metadata_cached},
@@ -59,11 +60,26 @@ pub async fn test_rw_with_table(
     let now = utc_from_system_time(now.into())?;
     ensure_crypto_provider();
     let options = postgres_connect_options(dsn, tls);
+    let mut conn = connect_postgres(&options, dsn).await?;
     let conn_start = Instant::now();
-    let mut conn = connect_postgres(&options, dsn, tls).await?;
-    set_postgres_session_timeouts(&mut conn).await?;
-
-    let health_info = fetch_postgres_health_info(&mut conn).await?;
+    measure(
+        "postgres",
+        "ping",
+        sqlx::raw_sql("SELECT 1").execute(&mut conn),
+    )
+    .await?;
+    measure(
+        "postgres",
+        "session_setup",
+        set_postgres_session_timeouts(&mut conn),
+    )
+    .await?;
+    let health_info = measure(
+        "postgres",
+        "server_info",
+        fetch_postgres_health_info(&mut conn, table_name),
+    )
+    .await?;
 
     // Fetch recovery state and lag together. These used to be two consecutive
     // queries even though the lag expression already called
@@ -71,41 +87,54 @@ pub async fn test_rw_with_table(
     // Keeping the primary's `NULL` lag result is important: it retires the
     // previous gauge when a standby is promoted instead of freezing it at its
     // last pre-promotion value.
-    let replication_state = fetch_postgres_replication_state(&mut conn).await?;
+    let replication_state = measure(
+        "postgres",
+        "replication",
+        fetch_postgres_replication_state(&mut conn),
+    )
+    .await?;
     record_replication_lag("postgres", replication_state.lag_seconds);
 
-    if replication_state.in_recovery {
-        return postgres_read_only_result(
-            dsn,
-            tls,
-            &mut conn,
-            cert_cache,
-            health_info,
-            "Database is in recovery mode",
-        )
-        .await;
+    let read_only_reason = if replication_state.in_recovery {
+        Some("Database is in recovery mode")
+    } else {
+        health_info
+            .read_only
+            .then_some("Transaction read-only mode enabled")
+    };
+    if read_only_reason.is_none() {
+        monitor_postgres_blocked_sessions(&mut conn).await;
+        let id = postgres_read_write_cycle_resilient(&mut conn, now, range, table_name).await?;
+        if !health_info.index_exists {
+            let sql = format!("CREATE INDEX IF NOT EXISTS idx_{table_name}_t2 ON {table_name}(t2)");
+            if measure(
+                "postgres",
+                "create_index",
+                sqlx::query(AssertSqlSafe(sql)).execute(&mut conn),
+            )
+            .await
+            .is_err()
+            {
+                TABLE_MAINTENANCE_ERRORS
+                    .with_label_values(&["postgres", "create_index"])
+                    .inc();
+            }
+        }
+        postgres_cleanup_old_records(&mut conn, table_name).await;
+        if maybe_drop_postgres_table_hourly(&mut conn, now, id, table_name).await {
+            let _ = TABLE_ROWS.remove_label_values(&["postgres", table_name]);
+            let _ = TABLE_SIZE_BYTES.remove_label_values(&["postgres", table_name]);
+            crate::timing::invalidate_sizes();
+        } else {
+            update_postgres_table_rows_metric(&mut conn, table_name).await;
+            if sizes_due(health_info.db_host.as_deref()) {
+                update_postgres_size_metrics(&mut conn, table_name).await;
+            }
+        }
     }
-    if postgres_transaction_is_read_only(&mut conn).await? {
-        return postgres_read_only_result(
-            dsn,
-            tls,
-            &mut conn,
-            cert_cache,
-            health_info,
-            "Transaction read-only mode enabled",
-        )
-        .await;
-    }
-
-    monitor_postgres_blocked_sessions(&mut conn).await;
-    let id = postgres_read_write_cycle_resilient(&mut conn, now, range, table_name).await?;
-    postgres_cleanup_old_records(&mut conn, table_name).await;
-    update_postgres_table_rows_metric(&mut conn, table_name).await;
-    maybe_drop_postgres_table_hourly(&mut conn, now, id, table_name).await;
-    update_postgres_size_metrics(&mut conn, table_name).await;
 
     let tls_metadata = maybe_extract_postgres_tls(dsn, tls, &mut conn, cert_cache).await;
-    let _ = conn.close().await;
+    let _ = measure("postgres", "close", conn.close()).await;
     CONNECTION_DURATION.observe(conn_start.elapsed().as_secs_f64());
 
     Ok(HealthCheckResult {
@@ -113,8 +142,8 @@ pub async fn test_rw_with_table(
         db_host: health_info.db_host,
         uptime_seconds: health_info.uptime_seconds,
         tls_metadata,
-        read_only: false,
-        read_only_reason: None,
+        read_only: read_only_reason.is_some(),
+        read_only_reason: read_only_reason.map(str::to_owned),
     })
 }
 
@@ -142,7 +171,12 @@ async fn postgres_read_write_cycle(
 ) -> Result<u32> {
     ensure_postgres_table(conn, table_name).await?;
     let id = postgres_insert_and_verify(conn, now, range, table_name).await?;
-    postgres_transaction_rollback_test(conn, now, table_name).await?;
+    measure(
+        "postgres",
+        "transaction_test",
+        postgres_transaction_rollback_test(conn, now, table_name),
+    )
+    .await?;
     Ok(id)
 }
 
@@ -170,6 +204,8 @@ async fn postgres_read_write_cycle_resilient(
 }
 
 struct PostgresHealthInfo {
+    index_exists: bool,
+    read_only: bool,
     version: Option<String>,
     db_host: Option<String>,
     uptime_seconds: Option<i64>,
@@ -213,48 +249,19 @@ fn postgres_connect_options(dsn: &DSN, tls: &TlsConfig) -> PgConnectOptions {
     options
 }
 
-fn record_postgres_connect_metrics(tls: &TlsConfig, connect_timer: Instant) {
-    let connect_duration = connect_timer.elapsed().as_secs_f64();
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "connect"])
-        .observe(connect_duration);
-    if tls.mode.is_enabled() {
-        TLS_HANDSHAKE_DURATION
-            .with_label_values(&["postgres"])
-            .observe(connect_duration);
-    }
-}
-
-async fn connect_postgres(
-    options: &PgConnectOptions,
-    dsn: &DSN,
-    tls: &TlsConfig,
-) -> Result<sqlx::PgConnection> {
-    let connect_timer = Instant::now();
-    match options.connect().await {
-        Ok(conn) => {
-            record_postgres_connect_metrics(tls, connect_timer);
-            Ok(conn)
+async fn connect_postgres(options: &PgConnectOptions, dsn: &DSN) -> Result<sqlx::PgConnection> {
+    match measure("postgres", "connect", options.connect()).await {
+        Err(error) if matches!(error.downcast_ref::<sqlx::Error>(), Some(sqlx::Error::Database(db)) if db.code().as_deref() == Some("3D000")) =>
+        {
+            measure(
+                "postgres",
+                "create_database",
+                create_postgres_database(options, dsn),
+            )
+            .await?;
+            measure("postgres", "connect", options.connect()).await
         }
-        Err(err) => {
-            if let sqlx::Error::Database(db_err) = err {
-                if db_err
-                    .as_error()
-                    .downcast_ref::<PgDatabaseError>()
-                    .map(PgDatabaseError::code)
-                    == Some("3D000")
-                {
-                    create_postgres_database(options, dsn).await?;
-                    let conn = options.connect().await?;
-                    record_postgres_connect_metrics(tls, connect_timer);
-                    Ok(conn)
-                } else {
-                    Err(db_err.into())
-                }
-            } else {
-                Err(err.into())
-            }
-        }
+        result => result,
     }
 }
 
@@ -274,48 +281,34 @@ async fn create_postgres_database(options: &PgConnectOptions, dsn: &DSN) -> Resu
 }
 
 async fn set_postgres_session_timeouts(conn: &mut sqlx::PgConnection) -> Result<()> {
-    sqlx::query("SET statement_timeout = '5s'")
-        .execute(&mut *conn)
+    sqlx::raw_sql("SET statement_timeout = '5s'; SET lock_timeout = '2s'")
+        .execute(conn)
         .await
-        .context("Failed to set statement timeout")?;
-    sqlx::query("SET lock_timeout = '2s'")
-        .execute(&mut *conn)
-        .await
-        .context("Failed to set lock timeout")?;
+        .context("Failed to set PostgreSQL session timeouts")?;
     Ok(())
 }
 
-async fn fetch_postgres_health_info(conn: &mut sqlx::PgConnection) -> Result<PostgresHealthInfo> {
-    let version: Option<String> = sqlx::query_scalar("SHOW server_version")
-        .fetch_optional(&mut *conn)
-        .await
-        .context("Failed to fetch database version")?;
-    let db_host: Option<String> =
-        sqlx::query_scalar("SELECT COALESCE(inet_server_addr()::text, 'local')")
-            .fetch_optional(&mut *conn)
-            .await
-            .ok()
-            .flatten();
-    let uptime_seconds = sqlx::query_scalar::<_, i64>(
-        "SELECT EXTRACT(EPOCH FROM NOW() - pg_postmaster_start_time())::bigint",
+async fn fetch_postgres_health_info(
+    conn: &mut sqlx::PgConnection,
+    table_name: &str,
+) -> Result<PostgresHealthInfo> {
+    let row = sqlx::query(
+        "SELECT current_setting('server_version'), COALESCE(inet_server_addr()::text, 'local'),
+                EXTRACT(EPOCH FROM NOW() - pg_postmaster_start_time())::bigint,
+                current_setting('transaction_read_only') = 'on',
+                to_regclass($1) IS NOT NULL",
     )
-    .fetch_optional(&mut *conn)
+    .bind(format!("idx_{table_name}_t2"))
+    .fetch_one(conn)
     .await
-    .ok()
-    .flatten();
-
+    .context("Failed to fetch PostgreSQL server information")?;
     Ok(PostgresHealthInfo {
-        version,
-        db_host,
-        uptime_seconds,
+        version: row.try_get(0)?,
+        db_host: row.try_get(1)?,
+        uptime_seconds: row.try_get(2)?,
+        read_only: row.try_get(3)?,
+        index_exists: row.try_get(4)?,
     })
-}
-
-async fn postgres_transaction_is_read_only(conn: &mut sqlx::PgConnection) -> Result<bool> {
-    let (tx_read_only,): (String,) = sqlx::query_as("SHOW transaction_read_only;")
-        .fetch_one(&mut *conn)
-        .await?;
-    Ok(tx_read_only.eq_ignore_ascii_case("on"))
 }
 
 /// Recovery state and the distance a standby is behind its primary.
@@ -407,35 +400,16 @@ async fn fetch_postgres_replication_state(
     })
 }
 
-async fn postgres_read_only_result(
-    dsn: &DSN,
-    tls: &TlsConfig,
-    conn: &mut sqlx::PgConnection,
-    cert_cache: &CertCache,
-    health_info: PostgresHealthInfo,
-    reason: &str,
-) -> Result<HealthCheckResult> {
-    let tls_metadata = maybe_extract_postgres_tls(dsn, tls, conn, cert_cache).await;
-    Ok(HealthCheckResult {
-        version: health_info.version.unwrap_or_default(),
-        db_host: health_info.db_host,
-        uptime_seconds: health_info.uptime_seconds,
-        tls_metadata,
-        read_only: true,
-        read_only_reason: Some(reason.to_string()),
-    })
-}
-
 async fn monitor_postgres_blocked_sessions(conn: &mut sqlx::PgConnection) {
     // Absent beats stale. Updating only on success left the gauge frozen at the
     // last good reading, so a server that stopped answering this query kept
     // reporting a reassuring 0 -- or, worse, held a spike forever after the
     // contention had cleared.
-    match sqlx::query_scalar::<_, i64>(
+    match measure("postgres", "blocked_sessions", sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND state = 'active'",
     )
     .fetch_optional(&mut *conn)
-    .await
+    ).await
     {
         Ok(Some(blocked_count)) => {
             BLOCKED_SESSIONS
@@ -480,24 +454,16 @@ async fn ensure_postgres_table(conn: &mut sqlx::PgConnection, table_name: &str) 
         )
         "
     );
-    let create_table_timer = Instant::now();
-    if let Err(error) = sqlx::query(AssertSqlSafe(create_table_sql))
-        .execute(&mut *conn)
-        .await
-        && !is_ignorable_postgres_create_error(&error)
-    {
-        return Err(error.into());
-    }
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "create_table"])
-        .observe(create_table_timer.elapsed().as_secs_f64());
-
-    let create_index_sql =
-        format!("CREATE INDEX IF NOT EXISTS idx_{table_name}_t2 ON {table_name}(t2)");
-    sqlx::query(AssertSqlSafe(create_index_sql))
-        .execute(&mut *conn)
-        .await
-        .ok();
+    measure("postgres", "create_table", async {
+        match sqlx::query(AssertSqlSafe(create_table_sql))
+            .execute(conn)
+            .await
+        {
+            Err(error) if is_ignorable_postgres_create_error(&error) => Ok(()),
+            result => result.map(|_| ()),
+        }
+    })
+    .await?;
     Ok(())
 }
 
@@ -525,29 +491,29 @@ async fn postgres_insert_and_verify(
         DO UPDATE SET t1 = EXCLUDED.t1, t2 = CURRENT_TIMESTAMP, uuid = EXCLUDED.uuid
         "
     );
-    let insert_timer = Instant::now();
-    let insert_result = sqlx::query(AssertSqlSafe(insert_sql))
-        .bind(id_i32)
-        .bind(now.unix_timestamp())
-        .bind(uuid)
-        .execute(&mut *conn)
-        .await?;
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "insert"])
-        .observe(insert_timer.elapsed().as_secs_f64());
+    let insert_result = measure(
+        "postgres",
+        "insert",
+        sqlx::query(AssertSqlSafe(insert_sql))
+            .bind(id_i32)
+            .bind(now.unix_timestamp())
+            .bind(uuid)
+            .execute(&mut *conn),
+    )
+    .await?;
     ROWS_AFFECTED
         .with_label_values(&["postgres", "insert"])
         .inc_by(insert_result.rows_affected());
 
     let select_sql = format!("SELECT t1, uuid FROM {table_name} WHERE id = $1");
-    let select_timer = Instant::now();
-    let row: Option<(i64, Uuid)> = sqlx::query_as(AssertSqlSafe(select_sql))
-        .bind(id_i32)
-        .fetch_optional(&mut *conn)
-        .await?;
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "select"])
-        .observe(select_timer.elapsed().as_secs_f64());
+    let row: Option<(i64, Uuid)> = measure(
+        "postgres",
+        "select",
+        sqlx::query_as(AssertSqlSafe(select_sql))
+            .bind(id_i32)
+            .fetch_optional(&mut *conn),
+    )
+    .await?;
 
     // The row just written is gone: another instance's cleanup or hourly
     // drop removed it between the upsert and the read-back (a drop surfaces
@@ -596,8 +562,7 @@ async fn postgres_transaction_rollback_test(
         i32::try_from(rollback_seed).context("rollback test id out of range for PostgreSQL INT")?;
     let rollback_uuid = Uuid::new_v4();
 
-    let transaction_timer = Instant::now();
-    let mut tx = conn.begin().await?;
+    let mut tx = measure("postgres", "begin", conn.begin()).await?;
     let insert_tx_sql = format!(
         "INSERT INTO {table_name} (id, t1, uuid) VALUES ($1, 999, $2) \
          ON CONFLICT (id) DO UPDATE SET t1 = 999, t2 = CURRENT_TIMESTAMP"
@@ -625,7 +590,7 @@ async fn postgres_transaction_rollback_test(
             "Transaction update failed: expected 0, got {updated_value:?}"
         ));
     }
-    tx.rollback().await?;
+    measure("postgres", "rollback", tx.rollback()).await?;
 
     let select_rollback_sql = format!("SELECT t1 FROM {table_name} WHERE id = $1");
     let rolled_back_value: Option<i64> = sqlx::query_scalar(AssertSqlSafe(select_rollback_sql))
@@ -636,9 +601,6 @@ async fn postgres_transaction_rollback_test(
         return Err(anyhow!("Transaction rollback failed: value is still 0"));
     }
 
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "transaction_test"])
-        .observe(transaction_timer.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -646,18 +608,20 @@ async fn postgres_cleanup_old_records(conn: &mut sqlx::PgConnection, table_name:
     let delete_old_sql = format!(
         "DELETE FROM {table_name} WHERE id IN (SELECT id FROM {table_name} WHERE t2 < NOW() - INTERVAL '1 hour' LIMIT 10000)"
     );
-    let cleanup_timer = Instant::now();
-    if let Ok(delete_result) = sqlx::query(AssertSqlSafe(delete_old_sql))
-        .execute(&mut *conn)
-        .await
+    match measure(
+        "postgres",
+        "cleanup",
+        sqlx::query(AssertSqlSafe(delete_old_sql)).execute(&mut *conn),
+    )
+    .await
     {
-        ROWS_AFFECTED
+        Ok(result) => ROWS_AFFECTED
             .with_label_values(&["postgres", "delete"])
-            .inc_by(delete_result.rows_affected());
+            .inc_by(result.rows_affected()),
+        Err(_) => TABLE_MAINTENANCE_ERRORS
+            .with_label_values(&["postgres", "cleanup"])
+            .inc(),
     }
-    OPERATION_DURATION
-        .with_label_values(&["postgres", "cleanup"])
-        .observe(cleanup_timer.elapsed().as_secs_f64());
 }
 
 async fn update_postgres_table_rows_metric(conn: &mut sqlx::PgConnection, table_name: &str) {
@@ -668,11 +632,14 @@ async fn update_postgres_table_rows_metric(conn: &mut sqlx::PgConnection, table_
     );
     // Absent beats stale: a dropped table or a failing query must retire the
     // series rather than leave the last count standing as though current.
-    let row_count = sqlx::query_scalar::<_, i64>(AssertSqlSafe(row_count_sql))
-        .fetch_optional(&mut *conn)
-        .await
-        .ok()
-        .flatten();
+    let row_count = measure(
+        "postgres",
+        "table_rows",
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(row_count_sql)).fetch_optional(&mut *conn),
+    )
+    .await
+    .ok()
+    .flatten();
     set_or_retire(&TABLE_ROWS, &["postgres", table_name], row_count);
 }
 
@@ -681,42 +648,50 @@ async fn maybe_drop_postgres_table_hourly(
     now: OffsetDateTime,
     id: u32,
     table_name: &str,
-) {
+) -> bool {
     if now.minute() != 0 || id >= 5 {
-        return;
+        return false;
     }
 
     let count_sql = format!("SELECT COUNT(*) FROM {table_name}");
-    let exact_count = match sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql))
-        .fetch_optional(&mut *conn)
-        .await
+    let exact_count = match measure(
+        "postgres",
+        "count",
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql)).fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(count)) => count,
         // No row means the table is gone; another instance already dropped it,
         // which is the outcome this function was trying to reach.
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(_) => {
             TABLE_MAINTENANCE_ERRORS
                 .with_label_values(&["postgres", "count"])
                 .inc();
-            return;
+            return false;
         }
     };
 
     if exact_count >= 100_000 {
-        return;
+        return false;
     }
 
     let drop_table_sql = format!("DROP TABLE IF EXISTS {table_name}");
-    if sqlx::query(AssertSqlSafe(drop_table_sql))
-        .execute(&mut *conn)
-        .await
-        .is_err()
+    if measure(
+        "postgres",
+        "drop",
+        sqlx::query(AssertSqlSafe(drop_table_sql)).execute(&mut *conn),
+    )
+    .await
+    .is_err()
     {
         TABLE_MAINTENANCE_ERRORS
             .with_label_values(&["postgres", "drop"])
             .inc();
+        return false;
     }
+    true
 }
 
 async fn update_postgres_size_metrics(conn: &mut sqlx::PgConnection, table_name: &str) {
@@ -724,9 +699,12 @@ async fn update_postgres_size_metrics(conn: &mut sqlx::PgConnection, table_name:
     // must stop being reported rather than pinning the last known value, which
     // would make a growing table look permanently stable.
     let size_sql = format!("SELECT pg_total_relation_size('{table_name}')");
-    match sqlx::query_scalar::<_, i64>(AssertSqlSafe(size_sql))
-        .fetch_optional(&mut *conn)
-        .await
+    match measure(
+        "postgres",
+        "table_size",
+        sqlx::query_scalar::<_, i64>(AssertSqlSafe(size_sql)).fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(table_bytes)) => {
             TABLE_SIZE_BYTES
@@ -738,9 +716,13 @@ async fn update_postgres_size_metrics(conn: &mut sqlx::PgConnection, table_name:
         }
     }
 
-    match sqlx::query_scalar::<_, i64>("SELECT pg_database_size(current_database())")
-        .fetch_optional(&mut *conn)
-        .await
+    match measure(
+        "postgres",
+        "database_size",
+        sqlx::query_scalar::<_, i64>("SELECT pg_database_size(current_database())")
+            .fetch_optional(&mut *conn),
+    )
+    .await
     {
         Ok(Some(db_size)) => {
             DATABASE_SIZE_BYTES
@@ -774,9 +756,13 @@ async fn extract_tls_metadata(
     cert_cache: &CertCache,
 ) -> Result<TlsMetadata> {
     // Query pg_stat_ssl for TLS information
-    let row = sqlx::query("SELECT version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
-        .fetch_optional(conn)
-        .await?;
+    let row = measure(
+        "postgres",
+        "tls_info",
+        sqlx::query("SELECT version, cipher FROM pg_stat_ssl WHERE pid = pg_backend_pid()")
+            .fetch_optional(conn),
+    )
+    .await?;
 
     let mut metadata = row.map_or_else(TlsMetadata::default, |row| {
         let version: Option<String> = row.try_get(0).ok();

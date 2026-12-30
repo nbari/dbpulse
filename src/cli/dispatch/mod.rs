@@ -55,6 +55,20 @@ fn extract_tls_config(dsn: &DSN) -> Result<TlsConfig> {
     })
 }
 
+pub(crate) fn monitor_options(matches: &ArgMatches) -> crate::pulse::MonitorOptions {
+    crate::pulse::MonitorOptions {
+        detailed: matches.get_flag("detailed"),
+        jitter: matches
+            .get_one::<u16>("jitter")
+            .copied()
+            .unwrap_or_default(),
+        size_interval: matches
+            .get_one::<u32>("size-interval")
+            .copied()
+            .unwrap_or(300),
+    }
+}
+
 /// Convert `ArgMatches` into typed Action enum with validation
 ///
 /// # Errors
@@ -130,6 +144,28 @@ mod tests {
                 assert_eq!(tls.mode, TlsMode::Disable);
             }
         }
+    }
+
+    #[test]
+    fn monitor_cli_settings() {
+        let args = ["dbpulse", "--dsn", "postgres://user:pass@localhost/db"];
+        let defaults = monitor_options(&commands::new().try_get_matches_from(args).unwrap());
+        assert_eq!(defaults.size_interval, 300);
+        assert_eq!(defaults.jitter, 0);
+        assert!(!defaults.detailed);
+        let matches = commands::new()
+            .try_get_matches_from(args.into_iter().chain([
+                "--size-interval",
+                "0",
+                "--jitter",
+                "12",
+                "--detailed",
+            ]))
+            .unwrap();
+        let options = monitor_options(&matches);
+        assert_eq!(options.size_interval, 0);
+        assert_eq!(options.jitter, 12);
+        assert!(options.detailed);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use dsn::DSN;
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
 };
 use rustls_pemfile::{certs, private_key};
@@ -11,7 +12,7 @@ use std::{
     io::Cursor,
     net::IpAddr,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 use time::OffsetDateTime;
@@ -86,22 +87,17 @@ fn remaining_probe_budget() -> Option<Duration> {
 /// Seconds in a day, used to floor the certificate expiry gauge.
 const SECONDS_PER_DAY: i64 = 86_400;
 
-static CRYPTO_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
+pub(super) static CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(aws_lc_rs::default_provider()));
 
-/// Ensure the rustls crypto provider is initialized
+/// Ensure the process has a default rustls crypto provider.
 ///
-/// This should be called before any TLS operations. It's safe to call
-/// multiple times as initialization only happens once.
-///
-/// # Panics
-///
-/// Panics if the crypto provider cannot be installed (should never happen in practice)
+/// `SQLx` needs a process default when building its CA-only verifier. An embedding
+/// application's provider takes precedence if it was already installed.
 pub fn ensure_crypto_provider() {
+    static CRYPTO_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
     CRYPTO_PROVIDER_INIT.get_or_init(|| {
-        if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
-            eprintln!("failed to install ring crypto provider: {err:?}");
-            std::process::exit(1);
-        }
+        let _ = CRYPTO_PROVIDER.as_ref().clone().install_default();
     });
 }
 
@@ -112,6 +108,15 @@ pub enum TlsProbeProtocol {
     Postgres,
     /// MySQL/MariaDB STARTTLS negotiation (`-starttls mysql`)
     Mysql,
+}
+
+impl TlsProbeProtocol {
+    const fn database(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+        }
+    }
 }
 
 /// Perform a lightweight TLS handshake to extract certificate metadata
@@ -138,12 +143,20 @@ pub async fn probe_certificate_expiry(
         return Ok(None);
     };
 
-    timeout(
-        budget,
-        probe_certificate_expiry_inner(dsn, default_port, protocol, tls),
-    )
+    if dsn.host.is_none() {
+        return Ok(None);
+    }
+    crate::timing::measure(protocol.database(), "tls_probe", async {
+        timeout(
+            budget,
+            probe_certificate_expiry_inner(dsn, default_port, protocol, tls),
+        )
+        .await
+        .with_context(|| {
+            format!("TLS certificate probe timed out after {budget:?} ({protocol:?})")
+        })?
+    })
     .await
-    .map_err(|_| anyhow!("TLS certificate probe timed out after {budget:?} ({protocol:?})"))?
 }
 
 async fn probe_certificate_expiry_inner(
@@ -158,6 +171,7 @@ async fn probe_certificate_expiry_inner(
     };
     let port = dsn.port.unwrap_or(default_port);
 
+    let tcp_start = Instant::now();
     let mut stream = TcpStream::connect((host.as_str(), port))
         .await
         .with_context(|| {
@@ -166,6 +180,9 @@ async fn probe_certificate_expiry_inner(
             )
         })?;
 
+    crate::metrics::TLS_TCP_DURATION
+        .with_label_values(&[protocol.database()])
+        .observe(tcp_start.elapsed().as_secs_f64());
     match protocol {
         TlsProbeProtocol::Postgres => send_postgres_ssl_request(&mut stream).await?,
         TlsProbeProtocol::Mysql => perform_mysql_starttls(&mut stream).await?,
@@ -176,6 +193,7 @@ async fn probe_certificate_expiry_inner(
         .context("failed to build TLS connector for certificate probe")?;
     let server_name = server_name_from_host(&host)
         .with_context(|| format!("invalid server name for TLS probe: {host}"))?;
+    let handshake_start = Instant::now();
     let tls_stream = connector
         .connect(server_name, stream)
         .await
@@ -183,6 +201,9 @@ async fn probe_certificate_expiry_inner(
             format!("failed to complete TLS handshake for certificate probe ({protocol:?})")
         })?;
 
+    crate::metrics::TLS_HANDSHAKE_DURATION
+        .with_label_values(&[protocol.database()])
+        .observe(handshake_start.elapsed().as_secs_f64());
     extract_expiry_from_tls_stream(&tls_stream)
         .with_context(|| "failed to extract certificate metadata from TLS stream".to_string())
 }
@@ -335,8 +356,6 @@ async fn probe_root_store(tls: &TlsConfig) -> Result<RootCertStore> {
 }
 
 async fn build_tls_connector(tls: &TlsConfig) -> Result<TlsConnector> {
-    ensure_crypto_provider();
-
     // Under verify-ca / verify-full the operator has asked for an authenticated
     // server, and the certificate metadata this probe feeds into
     // dbpulse_tls_cert_expiry_days must be trustworthy: an unverified handshake
@@ -350,20 +369,19 @@ async fn build_tls_connector(tls: &TlsConfig) -> Result<TlsConnector> {
     // connection would make the probe fail on a certificate the database
     // accepts, silently dropping dbpulse_tls_cert_expiry_days for exactly the
     // operators who asked for verification.
-    let builder = match tls.mode {
+    let verifier: Arc<dyn ServerCertVerifier> = match tls.mode {
         TlsMode::VerifyCA | TlsMode::VerifyFull => {
-            let verifier = CertCapturingVerifier::with_root_certificates(
+            Arc::new(CertCapturingVerifier::with_root_certificates(
                 probe_root_store(tls).await?,
                 matches!(tls.mode, TlsMode::VerifyCA),
-            )?;
-            ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
+            )?)
         }
-        TlsMode::Disable | TlsMode::Require => ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifier)),
+        TlsMode::Disable | TlsMode::Require => Arc::new(NoVerifier),
     };
+    let builder = ClientConfig::builder_with_provider(Arc::clone(&CRYPTO_PROVIDER))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
 
     let config = if let (Some(cert_path), Some(key_path)) = (&tls.cert, &tls.key) {
         let certs = load_cert_chain(cert_path.as_path()).await?;

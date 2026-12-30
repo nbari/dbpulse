@@ -100,9 +100,9 @@ jobs:
             -e MARIADB_ROOT_PASSWORD=secret \
             -e MARIADB_DATABASE=testdb \
             -p 3306:3306 \
-            -v $PWD/.certs/mariadb/server.crt:/etc/mysql/ssl/server.crt:ro \
-            -v $PWD/.certs/mariadb/server.key:/etc/mysql/ssl/server.key:ro \
-            -v $PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro \
+            -v "$PWD/.certs/mariadb/server.crt:/etc/mysql/ssl/server.crt:ro" \
+            -v "$PWD/.certs/mariadb/server.key:/etc/mysql/ssl/server.key:ro" \
+            -v "$PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro" \
             mariadb:12 \
             --ssl-cert=/etc/mysql/ssl/server.crt \
             --ssl-key=/etc/mysql/ssl/server.key \
@@ -148,9 +148,9 @@ jobs:
             -e MARIADB_ROOT_PASSWORD=secret \
             -e MARIADB_DATABASE=testdb \
             -p 3307:3306 \
-            -v $PWD/.certs/mariadb/server-othername.crt:/etc/mysql/ssl/server.crt:ro \
-            -v $PWD/.certs/mariadb/server-othername.key:/etc/mysql/ssl/server.key:ro \
-            -v $PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro \
+            -v "$PWD/.certs/mariadb/server-othername.crt:/etc/mysql/ssl/server.crt:ro" \
+            -v "$PWD/.certs/mariadb/server-othername.key:/etc/mysql/ssl/server.key:ro" \
+            -v "$PWD/.certs/mariadb/ca.crt:/etc/mysql/ssl/ca.crt:ro" \
             mariadb:12 \
             --ssl-cert=/etc/mysql/ssl/server.crt \
             --ssl-key=/etc/mysql/ssl/server.key \

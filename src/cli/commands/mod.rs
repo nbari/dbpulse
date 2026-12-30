@@ -99,6 +99,31 @@ pub fn new() -> Command {
         .arg(listen_arg())
         .arg(port_arg())
         .arg(range_arg())
+        .arg(
+            Arg::new("detailed")
+                .long("detailed")
+                .env("DBPULSE_DETAILED")
+                .action(clap::ArgAction::SetTrue)
+                .help("Include operation timings and outcomes in each JSON pulse"),
+        )
+        .arg(
+            Arg::new("jitter")
+                .long("jitter")
+                .env("DBPULSE_JITTER")
+                .value_name("SECONDS")
+                .default_value("0")
+                .value_parser(clap::value_parser!(u16))
+                .help("Randomize the first check by up to this many seconds"),
+        )
+        .arg(
+            Arg::new("size-interval")
+                .long("size-interval")
+                .env("DBPULSE_SIZE_INTERVAL")
+                .value_name("SECONDS")
+                .default_value("300")
+                .value_parser(clap::value_parser!(u32))
+                .help("Minimum time between size queries, 0 to sample every check"),
+        )
 }
 
 #[cfg(test)]

@@ -1,3 +1,44 @@
+## Unreleased
+
+### Added
+
+* Compare fresh SQLx connections with a `SELECT 1` round trip on the same
+  session. Track attempts, errors and timeouts per operation. Use `--detailed`
+  for elapsed milliseconds and outcomes in each JSON pulse.
+* Export client and dependency versions in `dbpulse_build_info`. The Grafana
+  dashboard shows build changes, latency baselines, P99 sample counts,
+  maintenance errors and failed attempts. Optional Prometheus rules detect
+  sustained connection regressions.
+* Report connection medians against the previous stable release for PostgreSQL
+  and MariaDB with TLS enabled and disabled on lockfile changes.
+* Add optional startup jitter with `--jitter` (default 0 seconds).
+
+### Fixed
+
+* Serve Prometheus text with the correct content type for Prometheus 3.
+* Skip redundant PostgreSQL index creation. Report index lock timeouts and
+  cleanup failures without hiding successful read/write results.
+* Retire stale database observations after failure and stale write-side gauges
+  on read-only servers. Classify common database errors by driver codes.
+
+### Changed
+
+* Measure actual Rustls handshake and TCP setup on certificate cache misses.
+  Earlier handshake samples included the whole SQLx connection. Use the
+  `connect` operation for per-check connection latency.
+* Measure connection hold time after connect, add finer latency buckets and
+  use a monotonic clock for elapsed time and scheduling.
+* Combine server metadata queries and refresh database and table sizes every
+  300 seconds by default. Set `--size-interval 0` for the old cadence.
+* Prepare signed release candidates on `sandbox` and publish the tested `develop`
+  commit with `just release`. Release downloads and the GHCR image carry
+  provenance attestations.
+* Updated Cargo dependencies, including UUID 1.30.
+* Use the same Rustls AWS-LC provider for database connections and certificate
+  probes. A local MariaDB 12 comparison found roughly 1.8 ms of additional
+  TLS connection latency with Rustls 0.23.49 versus 0.23.46. Check the
+  connection baseline on your servers after upgrading.
+
 ## 0.10.3
 
 * Cargo update, including SQLx 0.9.1 ([TCP_NODELAY fix](https://github.com/transact-rs/sqlx/pull/4336#issuecomment-5503876280)).

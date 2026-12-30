@@ -456,3 +456,50 @@ async fn test_verify_full_rejects_hostname_mismatch() {
         "verify-full must reject a certificate that does not name the host"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires running PostgreSQL TLS fixture"]
+async fn cached_certificate_does_not_count_as_a_handshake() {
+    if skip_if_no_postgres() {
+        return;
+    }
+    // Use an isolated registry so concurrent TLS tests cannot inflate counts.
+    let port = pick_free_port();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dbpulse"))
+        .env("DBPULSE_DSN", get_postgres_tls_dsn("require"))
+        .env("DBPULSE_TLS_CERT_CACHE_TTL", "3600")
+        .args([
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--interval",
+            "1",
+        ])
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let body =
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(body) = fetch_metrics(port).await && body.lines().any(|line| {
+                    line == r#"dbpulse_iterations_total{database="postgres",status="success"} 2"#
+                }) {
+                    break body;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("expected two successful TLS checks");
+    child.kill().await.unwrap();
+    for sample in [
+        r#"dbpulse_operation_duration_seconds_count{database="postgres",operation="connect"} 2"#,
+        r#"dbpulse_operation_duration_seconds_count{database="postgres",operation="tls_probe"} 1"#,
+        r#"dbpulse_tls_probe_tcp_connect_duration_seconds_count{database="postgres"} 1"#,
+        r#"dbpulse_tls_handshake_duration_seconds_count{database="postgres"} 1"#,
+    ] {
+        assert!(body.lines().any(|line| line == sample), "missing {sample}");
+    }
+}
